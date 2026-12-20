@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_state;
+mod drag_overlay;
+mod drag_overlay_draw;
+mod drag_session;
 mod fence_events;
 mod fence_input;
 mod fence_menu;
@@ -79,6 +82,7 @@ fn main() {
     };
 
     register_fence_class(hinstance);
+    drag_overlay::register_drag_overlay_class(hinstance);
     let app = Rc::new(RefCell::new(AppState::new(gfx)));
     let Some(_tray) = create_tray_host(hinstance, app) else {
         return;
@@ -180,6 +184,7 @@ fn run_self_check() -> i32 {
     };
     let hinstance = hmodule.into();
     register_fence_class(hinstance);
+    drag_overlay::register_drag_overlay_class(hinstance);
 
     let app = Rc::new(RefCell::new(AppState::new(gfx)));
     let Some(test_win) = create_fence_window(hinstance, app, &default_cfg.fences[0], false) else {

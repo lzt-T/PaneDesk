@@ -1,10 +1,13 @@
+use crate::drag_session::DragStartPayload;
 use crate::renderer::GraphicsContext;
 use crate::tray::{
-    WM_APP_COMMAND, WM_APP_DROP_ITEM, WM_APP_REFRESH_ALL, WM_APP_REMOVE_FENCE,
-    WM_APP_RENAME_FENCE,
+    WM_APP_COMMAND, WM_APP_DRAG_CANCEL, WM_APP_DRAG_END, WM_APP_DRAG_MOVE, WM_APP_DRAG_START,
+    WM_APP_REFRESH_ALL, WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE,
 };
 use panedesk_core::grouping::{
-    assign_entry_to_fence, cleanup_assignments_for_removed_fence, partition_desktop_entries,
+    apply_custom_order, assign_entry_to_fence, cleanup_assignments_for_removed_fence,
+    insert_entry_into_order, partition_desktop_entries, remove_entry_from_order,
+    reorder_fence_entries,
 };
 use panedesk_core::model::{DesktopEntry, DisplayMonitorInfo, FenceConfig, FenceRect};
 use panedesk_core::storage::{
@@ -16,14 +19,7 @@ use panedesk_win32::shell_items::list_merged_desktop_entries;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-
-/// 跨盒拖拽投递的消息负载。
-pub struct DropItemPayload {
-    pub source_fence_id: String,
-    pub item_path: String,
-    pub target_hwnd: HWND,
-}
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageW};
 
 /// 进程级共享状态，负责配置持久化、多屏快照、桌面合并缓存与虚拟分组。
 pub struct AppState {
@@ -74,13 +70,26 @@ impl AppState {
         self.rebuild_buckets();
     }
 
-    /// 按当前配置与手动归类表重新划分桌面条目。
+    /// 按当前配置与手动归类表重新划分桌面条目，并应用各盒自定义顺序。
     pub fn rebuild_buckets(&mut self) {
-        self.desktop_buckets = partition_desktop_entries(
+        let mut buckets = partition_desktop_entries(
             &self.merged_desktop,
             &self.config.fences,
             &self.config.desktop_assignments,
         );
+        for (fence_id, entries) in &mut buckets {
+            if let Some(order) = self.config.item_orders.get(fence_id) {
+                apply_custom_order(entries, order);
+            }
+        }
+        self.desktop_buckets = buckets;
+    }
+
+    /// 对指定盒子的条目列表应用持久化的自定义顺序。
+    pub fn apply_order_for_fence(&self, fence_id: &str, entries: &mut [DesktopEntry]) {
+        if let Some(order) = self.config.item_orders.get(fence_id) {
+            apply_custom_order(entries, order);
+        }
     }
 
     /// 返回指定桌面分组盒当前分得的条目列表。
@@ -144,17 +153,47 @@ impl AppState {
         }
     }
 
-    /// 异步请求执行跨盒图标拖放。
-    pub fn post_drop_item(&self, source_fence_id: &str, item_path: &str, target_hwnd: HWND) {
-        if let Some(hwnd) = self.host_hwnd {
-            let payload = Box::into_raw(Box::new(DropItemPayload {
-                source_fence_id: source_fence_id.to_string(),
-                item_path: item_path.to_string(),
-                target_hwnd,
-            }));
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_APP_DROP_ITEM, WPARAM(0), LPARAM(payload as isize));
-            }
+    /// 返回宿主窗口句柄（供调用方在释放 `RefCell` 借用后同步发消息）。
+    pub fn host_hwnd(&self) -> Option<HWND> {
+        self.host_hwnd
+    }
+
+    /// 同步通知宿主启动拖拽预览会话，返回当前位置是否可放置。
+    pub fn send_drag_start_to(host: HWND, payload: DragStartPayload) -> bool {
+        let boxed = Box::into_raw(Box::new(payload));
+        let res = unsafe { SendMessageW(host, WM_APP_DRAG_START, WPARAM(0), LPARAM(boxed as isize)) };
+        res.0 != 0
+    }
+
+    /// 同步通知宿主更新拖拽位置与高亮反馈，返回当前位置是否可放置。
+    pub fn send_drag_move_to(host: HWND, screen_x: i32, screen_y: i32) -> bool {
+        let res = unsafe {
+            SendMessageW(
+                host,
+                WM_APP_DRAG_MOVE,
+                WPARAM(screen_x as isize as usize),
+                LPARAM(screen_y as isize),
+            )
+        };
+        res.0 != 0
+    }
+
+    /// 异步通知宿主结束拖拽并在目标位置落盘。
+    pub fn post_drag_end_to(host: HWND, screen_x: i32, screen_y: i32) {
+        unsafe {
+            let _ = PostMessageW(
+                host,
+                WM_APP_DRAG_END,
+                WPARAM(screen_x as isize as usize),
+                LPARAM(screen_y as isize),
+            );
+        }
+    }
+
+    /// 同步通知宿主取消当前拖拽并清除预览与高亮。
+    pub fn send_drag_cancel_to(host: HWND) {
+        unsafe {
+            let _ = SendMessageW(host, WM_APP_DRAG_CANCEL, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -179,6 +218,80 @@ impl AppState {
     /// 将指定桌面条目手动归类至目标桌面分组盒并重建分组桶。
     pub fn assign_desktop_item(&mut self, full_path: &str, target_fence_id: &str) {
         assign_entry_to_fence(&mut self.config.desktop_assignments, full_path, target_fence_id);
+        self.rebuild_buckets();
+        self.save();
+    }
+
+    /// 在同一盒子内重排图标顺序并持久化。
+    pub fn reorder_fence_item(
+        &mut self,
+        fence_id: &str,
+        current_paths: &[String],
+        from_index: usize,
+        target_index: usize,
+        is_desktop_group: bool,
+    ) -> bool {
+        let changed = reorder_fence_entries(
+            &mut self.config.item_orders,
+            fence_id,
+            current_paths,
+            from_index,
+            target_index,
+        );
+        if changed {
+            if is_desktop_group {
+                self.rebuild_buckets();
+            }
+            self.save();
+        }
+        changed
+    }
+
+    /// 在两个桌面分组盒之间移动条目，并按目标槽位更新双方自定义顺序。
+    pub fn assign_desktop_item_at(
+        &mut self,
+        source_fence_id: &str,
+        full_path: &str,
+        target_fence_id: &str,
+        target_paths: &[String],
+        insert_index: Option<usize>,
+    ) {
+        assign_entry_to_fence(&mut self.config.desktop_assignments, full_path, target_fence_id);
+        remove_entry_from_order(&mut self.config.item_orders, source_fence_id, full_path);
+        insert_entry_into_order(
+            &mut self.config.item_orders,
+            target_fence_id,
+            target_paths,
+            full_path,
+            insert_index,
+        );
+        self.rebuild_buckets();
+        self.save();
+    }
+
+    /// 在真实文件跨盒移动成功后更新源/目标自定义顺序（必要时同步更新桌面归类）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_order_after_transfer(
+        &mut self,
+        source_fence_id: &str,
+        source_path: &str,
+        target_fence_id: &str,
+        target_paths: &[String],
+        dest_path: &str,
+        insert_index: Option<usize>,
+        assign_desktop: bool,
+    ) {
+        if assign_desktop {
+            assign_entry_to_fence(&mut self.config.desktop_assignments, dest_path, target_fence_id);
+        }
+        remove_entry_from_order(&mut self.config.item_orders, source_fence_id, source_path);
+        insert_entry_into_order(
+            &mut self.config.item_orders,
+            target_fence_id,
+            target_paths,
+            dest_path,
+            insert_index,
+        );
         self.rebuild_buckets();
         self.save();
     }
@@ -222,6 +335,7 @@ impl AppState {
             return false;
         }
         self.config.fences.retain(|f| f.id != id);
+        self.config.item_orders.remove(id);
         cleanup_assignments_for_removed_fence(&mut self.config.desktop_assignments, id);
         self.rebuild_buckets();
         record_snapshot(&mut self.config, &self.display_signature);

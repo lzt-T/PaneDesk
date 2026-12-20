@@ -1,7 +1,7 @@
 use crate::app_state::AppState;
 use crate::fence_events::fence_wnd_proc;
 use crate::renderer::FenceRenderer;
-use crate::renderer_draw::{RenderState, TitleButtonKind};
+use crate::renderer_draw::{DropVisualState, RenderState, TitleButtonKind};
 use panedesk_core::layout::{
     collapsed_height, compute_grid_metrics, max_scroll_offset, min_fence_size,
 };
@@ -34,7 +34,11 @@ pub struct DragState {
     pub index: usize,
     pub start_x: f32,
     pub start_y: f32,
+    /// 按下时相对于图标单元格宽高的抓取点比例（0.15..=0.85）。
+    pub grab_rx: f32,
+    pub grab_ry: f32,
     pub active: bool,
+    pub can_drop: bool,
 }
 
 /// 辅助扩展：快速判定 `FenceKind` 是否为桌面分组。
@@ -63,6 +67,7 @@ pub struct FenceWindow {
     pub hovered_index: Option<usize>,
     pub selected_index: Option<usize>,
     pub drag_state: Option<DragState>,
+    pub drop_visual: Option<DropVisualState>,
     pub header_hovered: bool,
     pub hovered_button: Option<TitleButtonKind>,
     pub tracking_leave: bool,
@@ -164,6 +169,7 @@ pub fn create_fence_window(
         hovered_index: None,
         selected_index: None,
         drag_state: None,
+        drop_visual: None,
         header_hovered: false,
         hovered_button: None,
         tracking_leave: false,
@@ -261,12 +267,17 @@ impl FenceWindow {
     pub fn refresh_entries(&mut self) {
         self.entries = match &self.kind {
             FenceKind::DesktopGroup { .. } => self.app.borrow().entries_for_desktop_group(&self.id),
-            FenceKind::FolderPortal { folder_path } => list_folder_entries(folder_path),
+            FenceKind::FolderPortal { folder_path } => {
+                let mut items = list_folder_entries(folder_path);
+                self.app.borrow().apply_order_for_fence(&self.id, &mut items);
+                items
+            }
         };
         self.renderer.prune_icons(&self.entries);
         self.icon_loader.reset();
         self.selected_index = None;
         self.drag_state = None;
+        self.drop_visual = None;
         self.clamp_scroll();
         request_repaint(self.hwnd);
     }
@@ -286,6 +297,7 @@ impl FenceWindow {
                 hovered_index: self.hovered_index,
                 selected_index: self.selected_index,
                 dragging_index,
+                drop_visual: self.drop_visual,
                 header_hovered: self.header_hovered,
                 hovered_button: self.hovered_button,
             };

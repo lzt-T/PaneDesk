@@ -12,10 +12,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_BITMAP_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1StrokeStyle,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -31,6 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 pub struct GraphicsContext {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,
+    /// 共享圆头虚线画笔样式，用于拖拽占位槽位。
+    pub dashed_stroke: Option<ID2D1StrokeStyle>,
 }
 
 impl GraphicsContext {
@@ -39,7 +42,19 @@ impl GraphicsContext {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { d2d, dwrite })
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                ..Default::default()
+            };
+            let dashed_stroke = d2d.CreateStrokeStyle(&props, Some(&[4.0, 3.0])).ok();
+            Ok(Self {
+                d2d,
+                dwrite,
+                dashed_stroke,
+            })
         }
     }
 }
@@ -152,15 +167,26 @@ impl FenceRenderer {
 
             let width = cw as f32;
             let height = ch as f32;
-            draw_border(&target, width, height, metrics.scale);
+            let highlighted = state.drop_visual.map(|v| v.highlight_fence).unwrap_or(false);
+            draw_border(&target, width, height, metrics.scale, highlighted);
             draw_title_bar(&target, &title_fmt, &label_fmt, width, state, &metrics);
 
             if !state.collapsed {
                 draw_divider(&target, width, metrics.title_height);
-                if state.entries.is_empty() {
-                    draw_empty_state(&target, &empty_fmt, width, height, &metrics);
+                let has_drop_slot = state.drop_visual.and_then(|v| v.target_slot).is_some();
+                if state.entries.is_empty() && !has_drop_slot {
+                    draw_empty_state(&target, &empty_fmt, width, height, &metrics, highlighted);
                 } else {
-                    draw_items(&target, &label_fmt, &self.icons, width, height, state, &metrics);
+                    draw_items(
+                        &target,
+                        &label_fmt,
+                        ctx.dashed_stroke.as_ref(),
+                        &self.icons,
+                        width,
+                        height,
+                        state,
+                        &metrics,
+                    );
                     draw_scrollbar(&target, width, &metrics, state.entries.len(), state.scroll_y);
                 }
             }

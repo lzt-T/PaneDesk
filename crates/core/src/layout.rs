@@ -158,6 +158,36 @@ pub fn hit_test_item(
     None
 }
 
+/// 根据客户区鼠标坐标计算拖拽实时让位时的目标网格槽位索引（`0..total_slots`）；
+/// 空槽或位于标题栏时返回 `None`。
+pub fn hit_test_grid_slot(
+    metrics: &GridMetrics,
+    total_slots: usize,
+    scroll_y: f32,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
+    if total_slots == 0 || y < metrics.title_height {
+        return None;
+    }
+
+    let total_grid_width = metrics.columns as f32 * metrics.cell_width;
+    let extra_x = ((metrics.content_width - total_grid_width) * 0.5).max(0.0);
+    let grid_left = metrics.padding + extra_x;
+    let grid_top = metrics.title_height + metrics.padding - scroll_y;
+
+    let max_row = (total_slots - 1) / metrics.columns;
+    let raw_row = ((y - grid_top) / metrics.cell_height).floor() as isize;
+    if raw_row > max_row as isize {
+        return Some(total_slots - 1);
+    }
+
+    let row = raw_row.clamp(0, max_row as isize) as usize;
+    let raw_col = ((x - grid_left) / metrics.cell_width).floor() as isize;
+    let col = raw_col.clamp(0, (metrics.columns - 1) as isize) as usize;
+    Some((row * metrics.columns + col).min(total_slots - 1))
+}
+
 /// 判断指定文件名是否属于应隐藏的系统内部文件。
 pub fn is_ignored_system_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -208,6 +238,26 @@ pub fn snap_rect_to_grid_and_edges(rect: FenceRect, work_area: FenceRect) -> Fen
     }
 
     clamp_rect_to_work_area(FenceRect::new(x, y, rect.width, rect.height), work_area)
+}
+
+/// 计算将原始宽高为 `(src_w, src_h)` 的位图等比完整居中放入 `bounds` 后的目标矩形。
+pub fn aspect_fit_rect(bounds: RectF, src_w: f32, src_h: f32) -> RectF {
+    let bw = bounds.width();
+    let bh = bounds.height();
+    if src_w <= 0.0 || src_h <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        return bounds;
+    }
+    let ratio = (bw / src_w).min(bh / src_h);
+    let draw_w = src_w * ratio;
+    let draw_h = src_h * ratio;
+    let left = bounds.left + (bw - draw_w) * 0.5;
+    let top = bounds.top + (bh - draw_h) * 0.5;
+    RectF {
+        left,
+        top,
+        right: left + draw_w,
+        bottom: top + draw_h,
+    }
 }
 
 /// 将矩形夹紧在工作区可视范围内，避免盒子跑到屏幕外面。
@@ -294,5 +344,82 @@ mod tests {
         assert_eq!(items[1].display_name, "Alpha");
         assert!(items[1].is_shortcut);
         assert_eq!(items[2].display_name, "zebra.txt");
+    }
+
+    #[test]
+    fn grid_slot_hit_test_for_reflow() {
+        let metrics = compute_grid_metrics(380.0, 480.0, 96);
+        assert_eq!(metrics.columns, 4);
+
+        // 空槽或标题栏返回 None
+        assert_eq!(hit_test_grid_slot(&metrics, 0, 0.0, 40.0, 80.0), None);
+        assert_eq!(hit_test_grid_slot(&metrics, 6, 0.0, 40.0, 10.0), None);
+
+        // 命中具体单元格
+        let cell0 = item_rect_at(&metrics, 0, 0.0);
+        assert_eq!(
+            hit_test_grid_slot(&metrics, 6, 0.0, cell0.left + 12.0, cell0.top + 12.0),
+            Some(0)
+        );
+        let cell5 = item_rect_at(&metrics, 5, 0.0);
+        assert_eq!(
+            hit_test_grid_slot(&metrics, 6, 0.0, cell5.left + 20.0, cell5.top + 20.0),
+            Some(5)
+        );
+
+        // 末行右侧空白和末行下方空白夹紧到最后一个槽位
+        assert_eq!(
+            hit_test_grid_slot(&metrics, 6, 0.0, cell5.right + 120.0, cell5.top + 10.0),
+            Some(5)
+        );
+        assert_eq!(
+            hit_test_grid_slot(&metrics, 6, 0.0, cell0.left + 10.0, cell5.bottom + 90.0),
+            Some(5)
+        );
+
+        // 左侧空白夹紧到该行首列
+        let cell4 = item_rect_at(&metrics, 4, 0.0);
+        assert_eq!(
+            hit_test_grid_slot(&metrics, 6, 0.0, 1.0, cell4.top + 10.0),
+            Some(4)
+        );
+
+        // 滚动偏移后的命中
+        let scrolled = item_rect_at(&metrics, 4, 36.0);
+        assert_eq!(
+            hit_test_grid_slot(&metrics, 6, 36.0, scrolled.left + 8.0, scrolled.top + 8.0),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn aspect_fit_preserves_ratio_and_centers() {
+        let bounds = RectF {
+            left: 10.0,
+            top: 20.0,
+            right: 58.0,
+            bottom: 68.0,
+        };
+
+        // 正方形铺满整个目标框
+        assert_eq!(aspect_fit_rect(bounds, 64.0, 64.0), bounds);
+
+        // 2:1 宽图应水平占满 48，垂直居中高 24
+        let wide = aspect_fit_rect(bounds, 200.0, 100.0);
+        assert_eq!(wide.left, 10.0);
+        assert_eq!(wide.right, 58.0);
+        assert_eq!(wide.top, 32.0);
+        assert_eq!(wide.bottom, 56.0);
+
+        // 1:2 竖图应垂直占满 48，水平居中宽 24
+        let tall = aspect_fit_rect(bounds, 100.0, 200.0);
+        assert_eq!(tall.left, 22.0);
+        assert_eq!(tall.right, 46.0);
+        assert_eq!(tall.top, 20.0);
+        assert_eq!(tall.bottom, 68.0);
+
+        // 零尺寸回退原矩形
+        assert_eq!(aspect_fit_rect(bounds, 0.0, 100.0), bounds);
+        assert_eq!(aspect_fit_rect(bounds, 100.0, -1.0), bounds);
     }
 }

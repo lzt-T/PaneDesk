@@ -86,6 +86,13 @@ pub fn reset_smart_desktop_layout(config: &mut AppConfig, work_area: FenceRect, 
     next.extend(portals);
     config.fences = next;
     config.desktop_assignments.clear();
+    // 仅保留自定义文件夹映射盒的排序记录，重置桌面分组盒顺序
+    config.item_orders.retain(|id, _| {
+        config
+            .fences
+            .iter()
+            .any(|f| f.id == *id && !f.is_desktop_group())
+    });
     config.host_native_desktop = true;
 }
 
@@ -132,6 +139,7 @@ pub fn load_config(path: &Path, work_area: FenceRect, dpi: u32) -> io::Result<Ap
         host_native_desktop: true,
         fences: build_default_desktop_fences(work_area, dpi),
         desktop_assignments: BTreeMap::new(),
+        item_orders: BTreeMap::new(),
         snapshots: legacy.snapshots,
     };
 

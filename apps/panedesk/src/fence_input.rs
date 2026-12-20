@@ -1,9 +1,11 @@
+use crate::app_state::AppState;
+use crate::drag_session::DragStartPayload;
 use crate::fence_menu::show_fence_menu;
 use crate::fence_window::{
     client_rect_f, request_repaint, toggle_collapse, DragState, FenceKindExt, FenceWindow,
 };
 use crate::renderer_draw::{title_buttons, TitleButtonKind};
-use panedesk_core::layout::{compute_grid_metrics, hit_test_item};
+use panedesk_core::layout::{compute_grid_metrics, hit_test_item, item_rect_at};
 use panedesk_core::model::FenceKind;
 use panedesk_win32::display::window_dpi;
 use panedesk_win32::shell_items::{desktop_folder_path, is_desktop_item_path};
@@ -20,8 +22,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
-    LoadCursorW, SetCursor, WindowFromPoint, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_SIZEALL,
+    LoadCursorW, SetCursor, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_NO,
 };
 
 const DRAG_START_DISTANCE: f32 = 8.0;
@@ -97,33 +99,104 @@ pub(crate) unsafe fn handle_mouse_move(
     rc_ref: &RefCell<FenceWindow>,
 ) {
     let (x, y) = unpack_lparam_point(lparam);
-    let mut should_capture = false;
-    let mut show_drag_cursor = false;
+    enum DragAction {
+        None,
+        Start {
+            host: Option<HWND>,
+            payload: DragStartPayload,
+        },
+        Move {
+            host: Option<HWND>,
+            screen_x: i32,
+            screen_y: i32,
+            fallback_can_drop: bool,
+        },
+    }
 
+    let mut action = DragAction::None;
     if let Ok(mut fence) = rc_ref.try_borrow_mut() {
-        if let Some(ref mut drag) = fence.drag_state {
+        if let Some(drag) = fence.drag_state {
             let dx = x - drag.start_x;
             let dy = y - drag.start_y;
             if !drag.active && (dx * dx + dy * dy).sqrt() >= DRAG_START_DISTANCE {
-                drag.active = true;
-                should_capture = true;
-                show_drag_cursor = true;
-                request_repaint(hwnd);
+                if let Some(entry) = fence.entries.get(drag.index) {
+                    let mut pt = POINT {
+                        x: x as i32,
+                        y: y as i32,
+                    };
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                    let host = fence.app.borrow().host_hwnd();
+                    let payload = DragStartPayload {
+                        source_fence_id: fence.id.clone(),
+                        item_index: drag.index,
+                        item_path: entry.full_path.clone(),
+                        display_name: entry.display_name.clone(),
+                        grab_rx: drag.grab_rx,
+                        grab_ry: drag.grab_ry,
+                        screen_x: pt.x,
+                        screen_y: pt.y,
+                    };
+                    if let Some(ref mut d) = fence.drag_state {
+                        d.active = true;
+                        d.can_drop = true;
+                    }
+                    request_repaint(hwnd);
+                    action = DragAction::Start { host, payload };
+                } else {
+                    fence.drag_state = None;
+                }
             } else if drag.active {
-                show_drag_cursor = true;
+                let mut pt = POINT {
+                    x: x as i32,
+                    y: y as i32,
+                };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let host = fence.app.borrow().host_hwnd();
+                action = DragAction::Move {
+                    host,
+                    screen_x: pt.x,
+                    screen_y: pt.y,
+                    fallback_can_drop: drag.can_drop,
+                };
             }
         }
-        if show_drag_cursor {
-            drop(fence);
-            if should_capture {
-                SetCapture(hwnd);
+    }
+
+    match action {
+        DragAction::Start { host, payload } => {
+            SetCapture(hwnd);
+            let can_drop = host
+                .map(|h| AppState::send_drag_start_to(h, payload))
+                .unwrap_or(true);
+            if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+                if let Some(ref mut drag) = fence.drag_state {
+                    drag.can_drop = can_drop;
+                }
             }
-            if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
-                SetCursor(cursor);
-            }
+            apply_drag_cursor(can_drop);
             return;
         }
+        DragAction::Move {
+            host,
+            screen_x,
+            screen_y,
+            fallback_can_drop,
+        } => {
+            let can_drop = host
+                .map(|h| AppState::send_drag_move_to(h, screen_x, screen_y))
+                .unwrap_or(fallback_can_drop);
+            if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+                if let Some(ref mut drag) = fence.drag_state {
+                    drag.can_drop = can_drop;
+                }
+            }
+            apply_drag_cursor(can_drop);
+            return;
+        }
+        DragAction::None => {}
+    }
 
+    if let Ok(mut fence) = rc_ref.try_borrow_mut() {
         if !fence.tracking_leave {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -165,6 +238,42 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
+/// 拖拽激活期间接管 `WM_SETCURSOR`，防止系统覆盖导致光标闪烁。
+pub(crate) unsafe fn handle_set_cursor(rc_ref: &RefCell<FenceWindow>) -> Option<LRESULT> {
+    let can_drop = rc_ref
+        .try_borrow()
+        .ok()
+        .and_then(|f| f.drag_state.filter(|d| d.active).map(|d| d.can_drop))?;
+    apply_drag_cursor(can_drop);
+    Some(LRESULT(1))
+}
+
+unsafe fn apply_drag_cursor(can_drop: bool) {
+    let id = if can_drop { IDC_ARROW } else { IDC_NO };
+    if let Ok(cursor) = LoadCursorW(None, id) {
+        SetCursor(cursor);
+    }
+}
+
+/// 取消当前正在进行的拖拽（右键 / `Esc` 触发），先释放借用再归还捕获并通知宿主。
+pub(crate) unsafe fn cancel_active_drag(hwnd: HWND, rc_ref: &RefCell<FenceWindow>) -> bool {
+    let host = rc_ref.try_borrow_mut().ok().and_then(|mut fence| {
+        let drag = fence.drag_state.filter(|d| d.active)?;
+        let _ = drag;
+        fence.drag_state = None;
+        request_repaint(hwnd);
+        Some(fence.app.borrow().host_hwnd())
+    });
+    let Some(host) = host else {
+        return false;
+    };
+    let _ = ReleaseCapture();
+    if let Some(h) = host {
+        AppState::send_drag_cancel_to(h);
+    }
+    true
+}
+
 pub(crate) unsafe fn handle_left_down(
     hwnd: HWND,
     lparam: LPARAM,
@@ -194,11 +303,19 @@ pub(crate) unsafe fn handle_left_down(
             let metrics = compute_grid_metrics(cw, ch, dpi);
             let hit = hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y);
             fence.selected_index = hit;
-            fence.drag_state = hit.map(|index| DragState {
-                index,
-                start_x: x,
-                start_y: y,
-                active: false,
+            fence.drag_state = hit.map(|index| {
+                let cell = item_rect_at(&metrics, index, fence.scroll_y);
+                let grab_rx = ((x - cell.left) / cell.width().max(1.0)).clamp(0.15, 0.85);
+                let grab_ry = ((y - cell.top) / cell.height().max(1.0)).clamp(0.15, 0.85);
+                DragState {
+                    index,
+                    start_x: x,
+                    start_y: y,
+                    grab_rx,
+                    grab_ry,
+                    active: false,
+                    can_drop: true,
+                }
             });
             request_repaint(hwnd);
         }
@@ -207,27 +324,24 @@ pub(crate) unsafe fn handle_left_down(
 
 pub(crate) unsafe fn handle_left_up(hwnd: HWND, lparam: LPARAM, rc_ref: &RefCell<FenceWindow>) {
     let (x, y) = unpack_lparam_point(lparam);
-    let drop_info = rc_ref.try_borrow_mut().ok().and_then(|mut fence| {
+    // 先取走拖拽状态再释放鼠标捕获，避免 ReleaseCapture 同步触发 WM_CAPTURECHANGED 时误发 cancel
+    let finish_host = rc_ref.try_borrow_mut().ok().and_then(|mut fence| {
         let drag = fence.drag_state.take()?;
         if !drag.active {
             return None;
         }
-        let item_path = fence.entries.get(drag.index)?.full_path.clone();
         request_repaint(hwnd);
-        Some((fence.app.clone(), fence.id.clone(), item_path))
+        Some(fence.app.borrow().host_hwnd())
     });
 
     let _ = ReleaseCapture();
-    if let Some((app, source_id, item_path)) = drop_info {
+    if let Some(Some(host)) = finish_host {
         let mut pt = POINT {
             x: x as i32,
             y: y as i32,
         };
         let _ = ClientToScreen(hwnd, &mut pt);
-        let target_hwnd = WindowFromPoint(pt);
-        if !target_hwnd.0.is_null() && target_hwnd != hwnd {
-            app.borrow().post_drop_item(&source_id, &item_path, target_hwnd);
-        }
+        AppState::post_drag_end_to(host, pt.x, pt.y);
     }
 }
 

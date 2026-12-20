@@ -1,8 +1,9 @@
+use crate::drag_session::DragStartPayload;
 use crate::tray::{
     add_tray_icon, execute_command, remove_tray_icon, show_tray_menu, TrayHost, WM_APP_COMMAND,
-    WM_APP_DROP_ITEM, WM_APP_REFRESH_ALL, WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE, WM_APP_TRAY,
+    WM_APP_DRAG_CANCEL, WM_APP_DRAG_END, WM_APP_DRAG_MOVE, WM_APP_DRAG_START, WM_APP_REFRESH_ALL,
+    WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE, WM_APP_TRAY,
 };
-use crate::app_state::DropItemPayload;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -71,10 +72,34 @@ pub(crate) unsafe extern "system" fn tray_wnd_proc(
             TrayHost::rename_fence_dialog(host_ref, &id_box);
             LRESULT(0)
         }
-        WM_APP_DROP_ITEM => {
-            let payload = Box::from_raw(lparam.0 as *mut DropItemPayload);
-            if let Ok(host) = host_ref.try_borrow() {
-                host.handle_drop_item(*payload);
+        WM_APP_DRAG_START => {
+            let payload = Box::from_raw(lparam.0 as *mut DragStartPayload);
+            let can_drop = host_ref
+                .try_borrow_mut()
+                .map(|mut host| host.handle_drag_start(*payload))
+                .unwrap_or(0);
+            LRESULT(can_drop)
+        }
+        WM_APP_DRAG_MOVE => {
+            let screen_x = wparam.0 as isize as i32;
+            let screen_y = lparam.0 as i32;
+            let can_drop = host_ref
+                .try_borrow_mut()
+                .map(|mut host| host.handle_drag_move(screen_x, screen_y))
+                .unwrap_or(0);
+            LRESULT(can_drop)
+        }
+        WM_APP_DRAG_END => {
+            let screen_x = wparam.0 as isize as i32;
+            let screen_y = lparam.0 as i32;
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.handle_drag_end(screen_x, screen_y);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DRAG_CANCEL => {
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.handle_drag_cancel();
             }
             LRESULT(0)
         }

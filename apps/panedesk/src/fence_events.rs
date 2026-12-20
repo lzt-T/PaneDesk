@@ -1,6 +1,7 @@
+use crate::app_state::AppState;
 use crate::fence_input::{
-    handle_drop_files, handle_left_down, handle_left_up, handle_mouse_move, handle_nchittest,
-    handle_right_up, unpack_lparam_point,
+    cancel_active_drag, handle_drop_files, handle_left_down, handle_left_up, handle_mouse_move,
+    handle_nchittest, handle_right_up, handle_set_cursor, unpack_lparam_point,
 };
 use crate::fence_window::{
     client_rect_f, request_repaint, toggle_collapse, FenceKindExt, FenceWindow,
@@ -20,14 +21,16 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos,
     GWLP_USERDATA, HTCAPTION, HWND_BOTTOM, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, WINDOWPOS,
     WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_WINDOWPOSCHANGING,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_WINDOWPOSCHANGING,
 };
 
 /// 桌面盒子窗口消息过程：统一使用 `try_borrow` 防止任何同步窗口消息重入导致 panic。
@@ -161,11 +164,36 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
             handle_left_up(hwnd, lparam, rc_ref);
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if let Some(res) = handle_set_cursor(rc_ref) {
+                return res;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_RBUTTONDOWN => {
+            if cancel_active_drag(hwnd, rc_ref) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 && cancel_active_drag(hwnd, rc_ref) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CAPTURECHANGED => {
-            if let Ok(mut fence) = rc_ref.try_borrow_mut() {
-                if fence.drag_state.take().is_some() {
-                    request_repaint(hwnd);
+            let cancel_host = rc_ref.try_borrow_mut().ok().and_then(|mut fence| {
+                let drag = fence.drag_state.take()?;
+                request_repaint(hwnd);
+                if drag.active {
+                    Some(fence.app.borrow().host_hwnd())
+                } else {
+                    None
                 }
+            });
+            if let Some(Some(host)) = cancel_host {
+                AppState::send_drag_cancel_to(host);
             }
             LRESULT(0)
         }

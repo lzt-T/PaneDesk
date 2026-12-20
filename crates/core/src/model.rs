@@ -143,6 +143,9 @@ pub struct AppConfig {
     /// 手动归类映射表：规范化小写完整路径 -> 目标桌面分组盒 ID。
     #[serde(default)]
     pub desktop_assignments: BTreeMap<String, String>,
+    /// 各盒子内的自定义图标顺序：键为盒子 ID，值为规范化小写完整路径列表。
+    #[serde(default)]
+    pub item_orders: BTreeMap<String, Vec<String>>,
     /// 键为显示器拓扑签名，值为对应拓扑下各盒子的布局快照。
     #[serde(default)]
     pub snapshots: BTreeMap<String, Vec<FenceLayoutSnapshot>>,
@@ -160,6 +163,7 @@ impl AppConfig {
             host_native_desktop: true,
             fences: Vec::new(),
             desktop_assignments: BTreeMap::new(),
+            item_orders: BTreeMap::new(),
             snapshots: BTreeMap::new(),
         }
     }

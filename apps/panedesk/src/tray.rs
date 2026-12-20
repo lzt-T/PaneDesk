@@ -1,4 +1,5 @@
-use crate::app_state::{AppState, DropItemPayload};
+use crate::app_state::AppState;
+use crate::drag_session::{DragSession, DragStartPayload};
 use crate::fence_window::{apply_layout, create_fence_window, FenceKindExt, FenceWindow};
 use crate::rename_dialog::prompt_rename;
 use crate::tray_wnd::tray_wnd_proc;
@@ -7,8 +8,7 @@ use panedesk_win32::desktop_layer::{
     attach_to_desktop, taskbar_created_message, NativeDesktopGuard,
 };
 use panedesk_win32::display::{enumerate_monitors, primary_work_area};
-use panedesk_win32::shell_items::desktop_folder_path;
-use panedesk_win32::shell_ops::{pick_folder_dialog, transfer_single_item};
+use panedesk_win32::shell_ops::pick_folder_dialog;
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -30,7 +30,10 @@ pub const WM_APP_COMMAND: u32 = WM_APP + 2;
 pub const WM_APP_REMOVE_FENCE: u32 = WM_APP + 3;
 pub const WM_APP_RENAME_FENCE: u32 = WM_APP + 4;
 pub const WM_APP_REFRESH_ALL: u32 = WM_APP + 5;
-pub const WM_APP_DROP_ITEM: u32 = WM_APP + 6;
+pub const WM_APP_DRAG_START: u32 = WM_APP + 6;
+pub const WM_APP_DRAG_MOVE: u32 = WM_APP + 7;
+pub const WM_APP_DRAG_END: u32 = WM_APP + 8;
+pub const WM_APP_DRAG_CANCEL: u32 = WM_APP + 9;
 
 pub const CMD_TOGGLE_ALL: usize = 1001;
 pub const CMD_TOGGLE_HOST_DESKTOP: usize = 1002;
@@ -50,6 +53,7 @@ pub struct TrayHost {
     desktop_guard: NativeDesktopGuard,
     app: Rc<RefCell<AppState>>,
     fences: Vec<Rc<RefCell<FenceWindow>>>,
+    drag_session: DragSession,
 }
 
 /// 创建隐藏宿主窗口与系统托盘图标，并拉起所有持久化盒子窗口。
@@ -95,6 +99,7 @@ pub fn create_tray_host(
         desktop_guard: NativeDesktopGuard::new(),
         app,
         fences: Vec::new(),
+        drag_session: DragSession::new(hinstance),
     }));
 
     let raw = Rc::into_raw(host.clone()) as isize;
@@ -251,50 +256,32 @@ impl TrayHost {
         }
     }
 
-    /// 处理跨盒拖放：桌面分组之间仅改虚拟归类，拖向文件夹映射盒则执行真实文件移动。
-    pub fn handle_drop_item(&self, payload: DropItemPayload) {
-        let target = self
-            .fences
-            .iter()
-            .find(|f| f.borrow().hwnd == payload.target_hwnd)
-            .cloned();
-        let Some(target_win) = target else {
-            return;
-        };
-        let (target_id, target_kind, target_hwnd) = {
-            let f = target_win.borrow();
-            (f.id.clone(), f.kind.clone(), f.hwnd)
-        };
-        if target_id == payload.source_fence_id {
-            return;
-        }
+    /// 启动一次图标拖拽预览会话。
+    pub fn handle_drag_start(&mut self, payload: DragStartPayload) -> isize {
+        let gfx = self.app.borrow();
+        self.drag_session.start(&gfx.gfx, &self.fences, payload)
+    }
 
-        match target_kind {
-            FenceKind::DesktopGroup { .. } => {
-                let source_is_group = self
-                    .fences
-                    .iter()
-                    .find(|f| f.borrow().id == payload.source_fence_id)
-                    .map(|f| f.borrow().kind.is_desktop_group())
-                    .unwrap_or(false);
-                if source_is_group {
-                    self.app
-                        .borrow_mut()
-                        .assign_desktop_item(&payload.item_path, &target_id);
-                } else if let Some(desktop_dir) = desktop_folder_path() {
-                    if let Some(dest) =
-                        transfer_single_item(target_hwnd, &payload.item_path, &desktop_dir, false)
-                    {
-                        self.app.borrow_mut().assign_desktop_item(&dest, &target_id);
-                    }
-                }
-                self.refresh_all();
-            }
-            FenceKind::FolderPortal { folder_path } => {
-                let _ = transfer_single_item(target_hwnd, &payload.item_path, &folder_path, false);
-                self.refresh_all();
-            }
+    /// 跟随鼠标更新拖拽预览浮层与目标高亮反馈。
+    pub fn handle_drag_move(&mut self, screen_x: i32, screen_y: i32) -> isize {
+        let gfx = self.app.borrow();
+        self.drag_session
+            .update_move(&gfx.gfx, &self.fences, screen_x, screen_y)
+    }
+
+    /// 结束拖拽并按最终落点执行同盒排序或跨盒移动。
+    pub fn handle_drag_end(&mut self, screen_x: i32, screen_y: i32) {
+        let need_refresh = self
+            .drag_session
+            .finish(&self.app, &self.fences, screen_x, screen_y);
+        if need_refresh {
+            self.refresh_all();
         }
+    }
+
+    /// 取消当前拖拽并清除预览浮层与高亮。
+    pub fn handle_drag_cancel(&mut self) {
+        self.drag_session.cancel(&self.fences);
     }
 
     /// 一键重置桌面分组为默认 3 盒智能布局（保留文件夹映射盒）。
@@ -345,6 +332,7 @@ impl TrayHost {
 
     /// 关闭所有窗口、恢复原生桌面图标并清理托盘图标。
     pub fn shutdown(&mut self) {
+        self.drag_session.destroy();
         self.desktop_guard.restore();
         for fence in self.fences.drain(..) {
             fence.borrow().destroy();

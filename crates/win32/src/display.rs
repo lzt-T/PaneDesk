@@ -1,8 +1,9 @@
 use panedesk_core::model::{DisplayMonitorInfo, FenceRect};
 use std::mem::size_of;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
@@ -81,5 +82,31 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
         96
     } else {
         dpi
+    }
+}
+
+/// 根据屏幕坐标返回所在显示器的工作区矩形与有效 DPI。
+pub fn monitor_rect_and_dpi_at(x: i32, y: i32) -> (FenceRect, u32) {
+    unsafe {
+        let hmonitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if hmonitor.0.is_null() {
+            return (primary_work_area(), 96);
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmonitor, (&mut info as *mut MONITORINFOEXW).cast()).as_bool() {
+            return (primary_work_area(), 96);
+        }
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let work = info.monitorInfo.rcWork;
+        let rect = FenceRect::new(
+            work.left,
+            work.top,
+            work.right - work.left,
+            work.bottom - work.top,
+        );
+        (rect, dpi_x.max(96))
     }
 }
