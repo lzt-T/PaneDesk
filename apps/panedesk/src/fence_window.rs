@@ -2,11 +2,14 @@ use crate::app_state::AppState;
 use crate::fence_events::fence_wnd_proc;
 use crate::renderer::FenceRenderer;
 use crate::renderer_draw::{DropVisualState, RenderState, TitleButtonKind};
+use panedesk_core::animation::CollapseAnimation;
 use panedesk_core::layout::{
     collapsed_height, compute_grid_metrics, max_scroll_offset, min_fence_size,
 };
 use panedesk_core::model::{DesktopEntry, FenceConfig, FenceKind, FenceRect};
-use panedesk_win32::backdrop::{allow_dark_mode_for_window, apply_win11_glass};
+use panedesk_win32::backdrop::{
+    allow_dark_mode_for_window, apply_win11_glass, set_glass_interactive,
+};
 use panedesk_win32::desktop_layer::attach_to_desktop;
 use panedesk_win32::display::window_dpi;
 use panedesk_win32::icon_loader::IconLoader;
@@ -16,17 +19,31 @@ use panedesk_win32::watcher::DirWatcher;
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
+use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, HBRUSH};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, LoadCursorW, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, KillTimer, LoadCursorW,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
+    GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNA, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 pub const FENCE_CLASS_NAME: PCWSTR = w!("PaneDeskPanelClass");
+/// 折叠/展开过渡动画使用的窗口定时器 ID。
+pub(crate) const TIMER_COLLAPSE_ANIM: usize = 1;
+/// 定时器采样间隔（10ms 避开 Windows 15.6ms 默认时钟粒度下 16ms 退化为 32Hz）。
+const COLLAPSE_TIMER_INTERVAL_MS: u32 = 10;
+
+/// 运行中的折叠/展开动画状态。
+pub struct CollapseAnimState {
+    pub spec: CollapseAnimation,
+    pub started_at: Instant,
+    pub width: i32,
+    pub last_height: i32,
+}
 
 /// 图标拖拽状态。
 #[derive(Debug, Clone, Copy)]
@@ -60,8 +77,12 @@ pub struct FenceWindow {
     pub kind: FenceKind,
     pub opacity: u8,
     pub collapsed: bool,
-    /// 展开状态下的完整高度，用于折叠后双击恢复。
+    /// 展开状态下的完整高度，用于折叠后恢复。
     pub expanded_height: i32,
+    /// 当前正在进行的折叠/展开动画状态。
+    pub collapse_anim: Option<CollapseAnimState>,
+    /// 当前内容区渲染透明度（0.0..=1.0）。
+    pub content_alpha: f32,
     pub entries: Vec<DesktopEntry>,
     pub scroll_y: f32,
     pub hovered_index: Option<usize>,
@@ -164,6 +185,8 @@ pub fn create_fence_window(
         opacity: config.opacity,
         collapsed: config.collapsed,
         expanded_height: config.rect.height.max(min_fence_size(dpi).1),
+        collapse_anim: None,
+        content_alpha: if config.collapsed { 0.0 } else { 1.0 },
         entries,
         scroll_y: 0.0,
         hovered_index: None,
@@ -196,9 +219,24 @@ pub fn create_fence_window(
     Some(instance)
 }
 
-/// 切换折叠/展开状态（先释放 `RefCell` 借用再调用 `SetWindowPos`，防止重入崩溃）。
+/// 切换折叠/展开状态并启动平滑过渡动画（先释放 `RefCell` 借用再调用 Win32 API，防止重入崩溃）。
 pub fn toggle_collapse(rc_ref: &RefCell<FenceWindow>) {
-    let (hwnd, width, target_h) = {
+    enum ToggleAction {
+        Noop {
+            hwnd: HWND,
+            target_h: i32,
+            width: i32,
+            had_anim: bool,
+            opacity: u8,
+        },
+        StartAnim {
+            hwnd: HWND,
+            had_anim: bool,
+            opacity: u8,
+        },
+    }
+
+    let action = {
         let mut fence = rc_ref.borrow_mut();
         let dpi = window_dpi(fence.hwnd);
         let mut rc = RECT::default();
@@ -206,18 +244,189 @@ pub fn toggle_collapse(rc_ref: &RefCell<FenceWindow>) {
             let _ = GetWindowRect(fence.hwnd, &mut rc);
         }
         let width = rc.right - rc.left;
-        let target_h = if !fence.collapsed {
-            fence.expanded_height = (rc.bottom - rc.top).max(min_fence_size(dpi).1);
-            fence.collapsed = true;
-            collapsed_height(dpi)
+        let current_h = rc.bottom - rc.top;
+        let had_anim = fence.collapse_anim.is_some();
+        let next_collapsed = !fence.collapsed;
+
+        // 仅在稳定展开态启动收起时记录完整高度，避免中途折返污染 expanded_height
+        if !fence.collapsed && !had_anim {
+            fence.expanded_height = current_h.max(min_fence_size(dpi).1);
+        }
+        fence.collapsed = next_collapsed;
+        if next_collapsed {
+            fence.hovered_index = None;
+            fence.selected_index = None;
+            fence.drag_state = None;
+        }
+
+        let spec = CollapseAnimation::new(
+            current_h,
+            collapsed_height(dpi),
+            fence.expanded_height,
+            next_collapsed,
+        );
+        if spec.is_noop() {
+            fence.collapse_anim = None;
+            fence.content_alpha = if next_collapsed { 0.0 } else { 1.0 };
+            ToggleAction::Noop {
+                hwnd: fence.hwnd,
+                target_h: spec.target_height(),
+                width,
+                had_anim,
+                opacity: fence.opacity,
+            }
         } else {
-            fence.collapsed = false;
-            fence.expanded_height
-        };
-        (fence.hwnd, width, target_h)
+            fence.content_alpha = spec.sample(0.0).content_alpha;
+            fence.collapse_anim = Some(CollapseAnimState {
+                spec,
+                started_at: Instant::now(),
+                width,
+                last_height: current_h,
+            });
+            ToggleAction::StartAnim {
+                hwnd: fence.hwnd,
+                had_anim,
+                opacity: fence.opacity,
+            }
+        }
     };
 
+    match action {
+        ToggleAction::Noop {
+            hwnd,
+            target_h,
+            width,
+            had_anim,
+            opacity,
+        } => {
+            if had_anim {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_COLLAPSE_ANIM);
+                }
+                set_glass_interactive(hwnd, false, opacity);
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    width,
+                    target_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+            }
+            if let Ok(fence) = rc_ref.try_borrow() {
+                fence.persist_geometry();
+            }
+            repaint_now(hwnd);
+        }
+        ToggleAction::StartAnim {
+            hwnd,
+            had_anim,
+            opacity,
+        } => {
+            if !had_anim {
+                // 动画期间切至轻量半透明底色，规避 DWM 高频重建亚克力模糊表面掉帧
+                set_glass_interactive(hwnd, true, opacity);
+            }
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_COLLAPSE_ANIM, COLLAPSE_TIMER_INTERVAL_MS, None);
+            }
+            repaint_now(hwnd);
+        }
+    }
+}
+
+/// 推进一帧折叠/展开动画；到达终点后停表、恢复亚克力并延迟落盘配置。
+pub fn step_collapse_animation(rc_ref: &RefCell<FenceWindow>) {
+    let step = {
+        let Ok(mut fence) = rc_ref.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut anim) = fence.collapse_anim else {
+            let hwnd = fence.hwnd;
+            drop(fence);
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_COLLAPSE_ANIM);
+            }
+            return;
+        };
+
+        let elapsed_ms = anim.started_at.elapsed().as_secs_f32() * 1000.0;
+        let frame = anim.spec.sample(elapsed_ms);
+        let height_changed = frame.height != anim.last_height;
+        let width = anim.width;
+        anim.last_height = frame.height;
+        fence.content_alpha = frame.content_alpha;
+
+        if frame.finished {
+            fence.collapse_anim = None;
+        }
+        (
+            fence.hwnd,
+            fence.opacity,
+            fence.collapsed,
+            width,
+            frame,
+            height_changed,
+        )
+    };
+
+    let (hwnd, opacity, collapsed, width, frame, height_changed) = step;
+    if height_changed {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                width,
+                frame.height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+        }
+    }
+
+    if frame.finished {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_COLLAPSE_ANIM);
+        }
+        set_glass_interactive(hwnd, false, opacity);
+        if !collapsed {
+            if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+                fence.clamp_scroll();
+            }
+        }
+        if let Ok(fence) = rc_ref.try_borrow() {
+            fence.persist_geometry();
+        }
+    }
+    repaint_now(hwnd);
+}
+
+/// 立即结束正在进行的折叠/展开动画并落到目标高度（用于拖拽、多屏切换或 DPI 变更前）。
+pub fn finish_collapse_animation(rc_ref: &RefCell<FenceWindow>, restore_glass: bool) {
+    let finish = {
+        let Ok(mut fence) = rc_ref.try_borrow_mut() else {
+            return;
+        };
+        let Some(anim) = fence.collapse_anim.take() else {
+            return;
+        };
+        fence.content_alpha = if fence.collapsed { 0.0 } else { 1.0 };
+        (
+            fence.hwnd,
+            fence.opacity,
+            fence.collapsed,
+            anim.width,
+            anim.spec.target_height(),
+        )
+    };
+
+    let (hwnd, opacity, collapsed, width, target_h) = finish;
     unsafe {
+        let _ = KillTimer(hwnd, TIMER_COLLAPSE_ANIM);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -225,22 +434,32 @@ pub fn toggle_collapse(rc_ref: &RefCell<FenceWindow>) {
             0,
             width,
             target_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
         );
+    }
+    if restore_glass {
+        set_glass_interactive(hwnd, false, opacity);
+    }
+    if !collapsed {
+        if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+            fence.clamp_scroll();
+        }
     }
     if let Ok(fence) = rc_ref.try_borrow() {
         fence.persist_geometry();
     }
-    request_repaint(hwnd);
+    repaint_now(hwnd);
 }
 
 /// 按当前配置同步窗口位置与折叠状态（先释放借用再调 `SetWindowPos`）。
 pub fn apply_layout(rc_ref: &RefCell<FenceWindow>, rect: FenceRect, collapsed: bool) {
+    finish_collapse_animation(rc_ref, true);
     let (hwnd, target_h) = {
         let mut fence = rc_ref.borrow_mut();
         let dpi = window_dpi(fence.hwnd);
         fence.expanded_height = rect.height.max(min_fence_size(dpi).1);
         fence.collapsed = collapsed;
+        fence.content_alpha = if collapsed { 0.0 } else { 1.0 };
         let h = if collapsed {
             collapsed_height(dpi)
         } else {
@@ -294,6 +513,8 @@ impl FenceWindow {
                 entries: &self.entries,
                 dpi,
                 collapsed: self.collapsed,
+                content_alpha: self.content_alpha,
+                expanded_height: self.expanded_height as f32,
                 scroll_y: self.scroll_y,
                 hovered_index: self.hovered_index,
                 selected_index: self.selected_index,
@@ -375,5 +596,13 @@ pub(crate) fn client_rect_f(hwnd: HWND) -> (f32, f32) {
 pub(crate) fn request_repaint(hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+/// 标记脏区并立即同步执行 `WM_PAINT`，保证窗口尺寸变更与 Direct2D 画面同拍呈现。
+pub(crate) fn repaint_now(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+        let _ = UpdateWindow(hwnd);
     }
 }

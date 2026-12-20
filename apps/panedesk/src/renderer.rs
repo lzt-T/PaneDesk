@@ -171,11 +171,20 @@ impl FenceRenderer {
             draw_border(&target, width, height, metrics.scale, highlighted);
             draw_title_bar(&target, &title_fmt, &label_fmt, width, state, &metrics);
 
-            if !state.collapsed {
-                draw_divider(&target, width, metrics.title_height);
+            if state.content_alpha > 0.01 && height > metrics.title_height + 6.0 * metrics.scale {
+                draw_divider(&target, width, metrics.title_height, state.content_alpha);
                 let has_drop_slot = state.drop_visual.and_then(|v| v.target_slot).is_some();
                 if state.entries.is_empty() && !has_drop_slot {
-                    draw_empty_state(&target, &empty_fmt, width, height, &metrics, highlighted);
+                    draw_empty_state(
+                        &target,
+                        &empty_fmt,
+                        width,
+                        height,
+                        state.expanded_height,
+                        &metrics,
+                        highlighted,
+                        state.content_alpha,
+                    );
                 } else {
                     draw_items(
                         &target,
@@ -187,7 +196,20 @@ impl FenceRenderer {
                         state,
                         &metrics,
                     );
-                    draw_scrollbar(&target, width, &metrics, state.entries.len(), state.scroll_y);
+                    let scrollbar_metrics = compute_grid_metrics(
+                        width,
+                        state.expanded_height.max(height),
+                        state.dpi,
+                    );
+                    draw_scrollbar(
+                        &target,
+                        width,
+                        height,
+                        &scrollbar_metrics,
+                        state.entries.len(),
+                        state.scroll_y,
+                        state.content_alpha,
+                    );
                 }
             }
 

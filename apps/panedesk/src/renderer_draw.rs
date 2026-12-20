@@ -46,6 +46,8 @@ pub struct RenderState<'a> {
     pub entries: &'a [DesktopEntry],
     pub dpi: u32,
     pub collapsed: bool,
+    pub content_alpha: f32,
+    pub expanded_height: f32,
     pub scroll_y: f32,
     pub hovered_index: Option<usize>,
     pub selected_index: Option<usize>,
@@ -253,8 +255,14 @@ unsafe fn draw_title_button(
 }
 
 /// 绘制标题栏与内容区之间的微弱分隔线。
-pub(crate) unsafe fn draw_divider(target: &ID2D1HwndRenderTarget, width: f32, y: f32) {
-    if let Ok(brush) = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.08), None) {
+pub(crate) unsafe fn draw_divider(
+    target: &ID2D1HwndRenderTarget,
+    width: f32,
+    y: f32,
+    content_alpha: f32,
+) {
+    let alpha = 0.08 * content_alpha.clamp(0.0, 1.0);
+    if let Ok(brush) = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, alpha), None) {
         target.DrawLine(
             D2D_POINT_2F { x: 10.0, y },
             D2D_POINT_2F { x: width - 10.0, y },
@@ -265,28 +273,38 @@ pub(crate) unsafe fn draw_divider(target: &ID2D1HwndRenderTarget, width: f32, y:
     }
 }
 
-/// 绘制空目录引导提示；拖拽悬停时切换为明确的释放提示。
+/// 绘制空目录引导提示（按展开态高度居中并随当前高度裁剪，避免动画期间上下跳动）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_empty_state(
     target: &ID2D1HwndRenderTarget,
     empty_fmt: &IDWriteTextFormat,
     width: f32,
     height: f32,
+    expanded_height: f32,
     metrics: &GridMetrics,
     highlighted: bool,
+    content_alpha: f32,
 ) {
+    let alpha = content_alpha.clamp(0.0, 1.0);
     let text = if highlighted {
         "松开即可放到这里"
     } else {
         "拖入文件到这里"
     };
     let color = if highlighted {
-        rgba(0.72, 0.90, 1.0, 0.95)
+        rgba(0.72, 0.90, 1.0, 0.95 * alpha)
     } else {
-        rgba(1.0, 1.0, 1.0, 0.45)
+        rgba(1.0, 1.0, 1.0, 0.45 * alpha)
     };
+    let clip = rect_f(0.0, metrics.title_height, width, height - 2.0);
+    if clip.bottom <= clip.top {
+        return;
+    }
     let wide: Vec<u16> = text.encode_utf16().collect();
+    target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if let Ok(brush) = target.CreateSolidColorBrush(&color, None) {
-        let r = rect_f(16.0, metrics.title_height, width - 16.0, height);
+        let layout_bottom = expanded_height.max(height);
+        let r = rect_f(16.0, metrics.title_height, width - 16.0, layout_bottom);
         target.DrawText(
             &wide,
             empty_fmt,
@@ -296,6 +314,7 @@ pub(crate) unsafe fn draw_empty_state(
             Default::default(),
         );
     }
+    target.PopAxisAlignedClip();
 }
 
 /// 绘制可见范围内的文件图标网格与名称（支持拖拽实时让位与虚线占位槽位）。
@@ -311,22 +330,26 @@ pub(crate) unsafe fn draw_items(
     metrics: &GridMetrics,
 ) {
     let scale = metrics.scale;
+    let content_alpha = state.content_alpha.clamp(0.0, 1.0);
     // 顶部裁剪区留出 4px 呼吸缓冲，避免滚动时图标和文字紧贴分隔线被硬切
     let clip = rect_f(0.0, metrics.title_height + 4.0 * scale, width, height - 2.0);
+    if clip.bottom <= clip.top {
+        return;
+    }
     target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     let reflow_slot = state.drop_visual.and_then(|v| v.target_slot);
-    let hover_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.11), None).ok();
-    let select_fill = target.CreateSolidColorBrush(&rgba(0.38, 0.69, 1.0, 0.24), None).ok();
-    let select_border = target.CreateSolidColorBrush(&rgba(0.47, 0.76, 1.0, 0.55), None).ok();
-    let text_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.94), None).ok();
-    let dragging_text_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.32), None).ok();
-    let dragging_outline = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.18), None).ok();
-    let shadow_brush = target.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.58), None).ok();
-    let placeholder_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.08), None).ok();
+    let hover_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.11 * content_alpha), None).ok();
+    let select_fill = target.CreateSolidColorBrush(&rgba(0.38, 0.69, 1.0, 0.24 * content_alpha), None).ok();
+    let select_border = target.CreateSolidColorBrush(&rgba(0.47, 0.76, 1.0, 0.55 * content_alpha), None).ok();
+    let text_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.94 * content_alpha), None).ok();
+    let dragging_text_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.32 * content_alpha), None).ok();
+    let dragging_outline = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.18 * content_alpha), None).ok();
+    let shadow_brush = target.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.58 * content_alpha), None).ok();
+    let placeholder_brush = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.08 * content_alpha), None).ok();
 
     if let Some(slot) = reflow_slot {
-        draw_placeholder_slot(target, dashed_stroke, metrics, slot, state.scroll_y, clip);
+        draw_placeholder_slot(target, dashed_stroke, metrics, slot, state.scroll_y, clip, content_alpha);
     }
 
     for (index, entry) in state.entries.iter().enumerate() {
@@ -383,7 +406,7 @@ pub(crate) unsafe fn draw_items(
         let icon_top = cell.top + 8.0 * scale;
         let icon_bounds = RectF { left: icon_left, top: icon_top, right: icon_left + metrics.icon_size, bottom: icon_top + metrics.icon_size };
         let icon_rect = rect_f(icon_bounds.left, icon_bounds.top, icon_bounds.right, icon_bounds.bottom);
-        let item_opacity = if is_faded_source { 0.24 } else { 1.0 };
+        let item_opacity = if is_faded_source { 0.24 } else { 1.0 } * content_alpha;
 
         if let Some(bitmap) = icons.get(&entry.full_path) {
             let sz = bitmap.GetSize();
@@ -425,25 +448,27 @@ unsafe fn draw_placeholder_slot(
     slot: usize,
     scroll_y: f32,
     clip: D2D_RECT_F,
+    content_alpha: f32,
 ) {
     let cell = item_rect_at(metrics, slot, scroll_y);
     if cell.bottom < clip.top || cell.top > clip.bottom {
         return;
     }
     let scale = metrics.scale;
+    let alpha = content_alpha.clamp(0.0, 1.0);
     let inset = 4.0 * scale;
     let rr = D2D1_ROUNDED_RECT {
         rect: rect_f(cell.left + inset, cell.top + inset, cell.right - inset, cell.bottom - inset),
         radiusX: 10.0 * scale,
         radiusY: 10.0 * scale,
     };
-    if let Ok(fill) = target.CreateSolidColorBrush(&rgba(0.38, 0.69, 1.0, 0.12), None) {
+    if let Ok(fill) = target.CreateSolidColorBrush(&rgba(0.38, 0.69, 1.0, 0.12 * alpha), None) {
         target.FillRoundedRectangle(&rr, &fill);
     }
-    if let Ok(border) = target.CreateSolidColorBrush(&rgba(0.55, 0.85, 1.0, 0.68), None) {
+    if let Ok(border) = target.CreateSolidColorBrush(&rgba(0.55, 0.85, 1.0, 0.68 * alpha), None) {
         target.DrawRoundedRectangle(&rr, &border, 1.5 * scale, dashed_stroke);
     }
-    if let Ok(plus) = target.CreateSolidColorBrush(&rgba(0.65, 0.88, 1.0, 0.55), None) {
+    if let Ok(plus) = target.CreateSolidColorBrush(&rgba(0.65, 0.88, 1.0, 0.55 * alpha), None) {
         let cx = (cell.left + cell.right) * 0.5;
         let cy = (cell.top + cell.bottom) * 0.5;
         let half = 6.0 * scale;
@@ -452,19 +477,25 @@ unsafe fn draw_placeholder_slot(
     }
 }
 
-/// 当内容超出高度时绘制右侧细圆角滚动条。
+/// 当内容超出高度时绘制右侧细圆角滚动条（基于展开态度量计算，并随当前高度裁剪）。
 pub(crate) unsafe fn draw_scrollbar(
     target: &ID2D1HwndRenderTarget,
     width: f32,
+    height: f32,
     metrics: &GridMetrics,
     item_count: usize,
     scroll_y: f32,
+    content_alpha: f32,
 ) {
     let max_scroll = max_scroll_offset(metrics, item_count);
     if max_scroll <= 0.5 || metrics.content_height <= 10.0 {
         return;
     }
     let scale = metrics.scale;
+    let clip = rect_f(0.0, metrics.title_height + 2.0 * scale, width, height - 2.0);
+    if clip.bottom <= clip.top {
+        return;
+    }
     let track_h = metrics.content_height - 12.0 * scale;
     let total_h = metrics.content_height + max_scroll;
     let thumb_h = (track_h * (metrics.content_height / total_h)).max(28.0 * scale);
@@ -473,7 +504,9 @@ pub(crate) unsafe fn draw_scrollbar(
     let bar_w = 4.0 * scale;
     let right = width - 4.0 * scale;
 
-    if let Ok(brush) = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.28), None) {
+    target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let alpha = 0.28 * content_alpha.clamp(0.0, 1.0);
+    if let Ok(brush) = target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, alpha), None) {
         let round = D2D1_ROUNDED_RECT {
             rect: rect_f(right - bar_w, top, right, top + thumb_h),
             radiusX: bar_w * 0.5,
@@ -481,6 +514,7 @@ pub(crate) unsafe fn draw_scrollbar(
         };
         target.FillRoundedRectangle(&round, &brush);
     }
+    target.PopAxisAlignedClip();
 }
 
 fn rect_f(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {

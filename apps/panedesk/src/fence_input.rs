@@ -51,7 +51,7 @@ pub(crate) unsafe fn handle_nchittest(hwnd: HWND, lparam: LPARAM, fence: &FenceW
     let top = y < border;
     let bottom = y >= ch - border;
 
-    if !fence.collapsed {
+    if !fence.collapsed && fence.collapse_anim.is_none() {
         if left && top {
             return LRESULT(HTTOPLEFT as isize);
         }
@@ -219,7 +219,7 @@ pub(crate) unsafe fn handle_mouse_move(
         } else {
             None
         };
-        let new_hover = if fence.collapsed {
+        let new_hover = if fence.collapsed || fence.collapse_anim.is_some() {
             None
         } else {
             let metrics = compute_grid_metrics(cw, ch, dpi);
@@ -299,7 +299,7 @@ pub(crate) unsafe fn handle_left_down(
     }
 
     if let Ok(mut fence) = rc_ref.try_borrow_mut() {
-        if !fence.collapsed {
+        if !fence.collapsed && fence.collapse_anim.is_none() {
             let metrics = compute_grid_metrics(cw, ch, dpi);
             let hit = hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y);
             fence.selected_index = hit;

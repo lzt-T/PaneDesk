@@ -4,14 +4,16 @@ use crate::fence_input::{
     handle_nchittest, handle_right_up, handle_set_cursor, unpack_lparam_point,
 };
 use crate::fence_window::{
-    client_rect_f, request_repaint, toggle_collapse, FenceKindExt, FenceWindow,
+    client_rect_f, finish_collapse_animation, request_repaint, step_collapse_animation,
+    toggle_collapse, FenceKindExt, FenceWindow, TIMER_COLLAPSE_ANIM,
 };
+use crate::renderer_draw::title_buttons;
 use panedesk_core::layout::{
     collapsed_height, compute_grid_metrics, hit_test_item, min_fence_size, select_work_area,
     snap_rect_to_grid_and_edges,
 };
 use panedesk_core::model::FenceRect;
-use panedesk_win32::backdrop::{apply_win11_glass, refresh_system_menu_theme};
+use panedesk_win32::backdrop::{refresh_system_menu_theme, set_glass_interactive};
 use panedesk_win32::display::{enumerate_monitors, window_dpi};
 use panedesk_win32::icon_loader::WM_APP_ICONS_READY;
 use panedesk_win32::shell_ops::open_path;
@@ -25,13 +27,13 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos,
+    DefWindowProcW, GetWindowLongPtrW, GetWindowRect, KillTimer, SetWindowLongPtrW, SetWindowPos,
     GWLP_USERDATA, HTCAPTION, HWND_BOTTOM, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, WINDOWPOS,
     WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGING,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 /// 桌面盒子窗口消息过程：统一使用 `try_borrow` 防止任何同步窗口消息重入导致 panic。
@@ -67,17 +69,27 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_WINDOWPOSCHANGING => {
             let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-            wp.hwndInsertAfter = HWND_BOTTOM;
-            wp.flags &= !SWP_NOZORDER;
+            let animating = rc_ref
+                .try_borrow()
+                .map(|f| f.collapse_anim.is_some())
+                .unwrap_or(false);
+            // 动画每帧仅改高度且显式带 SWP_NOZORDER 时跳过重排，避免触发全桌面 Z-order 抖动
+            if !(animating && (wp.flags & SWP_NOZORDER).0 != 0) {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+                wp.flags &= !SWP_NOZORDER;
+            }
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
             let dpi = window_dpi(hwnd);
             let (min_w, min_h) = min_fence_size(dpi);
-            let collapsed = rc_ref.try_borrow().map(|f| f.collapsed).unwrap_or(false);
+            let allow_collapsed_min = rc_ref
+                .try_borrow()
+                .map(|f| f.collapsed || f.collapse_anim.is_some())
+                .unwrap_or(false);
             let info = &mut *(lparam.0 as *mut MINMAXINFO);
             info.ptMinTrackSize.x = min_w;
-            info.ptMinTrackSize.y = if collapsed {
+            info.ptMinTrackSize.y = if allow_collapsed_min {
                 collapsed_height(dpi)
             } else {
                 min_h
@@ -89,10 +101,19 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
             let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if let Ok(mut fence) = rc_ref.try_borrow_mut() {
                 fence.renderer.resize(width, height);
-                fence.clamp_scroll();
+                if fence.collapse_anim.is_none() {
+                    fence.clamp_scroll();
+                }
             }
             request_repaint(hwnd);
             LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_COLLAPSE_ANIM {
+                step_collapse_animation(rc_ref);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -115,8 +136,9 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ENTERSIZEMOVE => {
+            finish_collapse_animation(rc_ref, false);
             if let Ok(opacity) = rc_ref.try_borrow().map(|f| f.opacity) {
-                apply_win11_glass(hwnd, true, opacity);
+                set_glass_interactive(hwnd, true, opacity);
             }
             LRESULT(0)
         }
@@ -137,7 +159,7 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
                 SWP_NOACTIVATE,
             );
             if let Ok(fence) = rc_ref.try_borrow() {
-                apply_win11_glass(hwnd, false, fence.opacity);
+                set_glass_interactive(hwnd, false, fence.opacity);
                 fence.persist_geometry();
             }
             request_repaint(hwnd);
@@ -200,6 +222,13 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = unpack_lparam_point(lparam);
+            let (cw, _ch) = client_rect_f(hwnd);
+            let buttons = title_buttons(cw, window_dpi(hwnd));
+            // 窗口类含 CS_DBLCLKS，快速连点标题栏按钮时第二次点击会被派发为双击，须按普通按下处理
+            if buttons.collapse.contains(x, y) || buttons.menu.contains(x, y) {
+                handle_left_down(hwnd, lparam, rc_ref);
+                return LRESULT(0);
+            }
             let path = rc_ref.try_borrow().ok().and_then(|fence| {
                 if fence.collapsed {
                     None
@@ -235,6 +264,7 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            finish_collapse_animation(rc_ref, true);
             let suggested = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
                 hwnd,
@@ -286,6 +316,7 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_COLLAPSE_ANIM);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = Rc::from_raw(ptr);
             LRESULT(0)
