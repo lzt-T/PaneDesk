@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "panedesk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "panedesk-core",
  "panedesk-win32",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "panedesk-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "panedesk-win32"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "notify",
  "panedesk-core",
