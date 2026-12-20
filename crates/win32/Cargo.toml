@@ -1,0 +1,10 @@
+[package]
+name = "panedesk-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+panedesk-core = { path = "../core" }
+notify.workspace = true
+windows.workspace = true

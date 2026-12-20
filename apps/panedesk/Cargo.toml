@@ -1,0 +1,14 @@
+[package]
+name = "panedesk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "panedesk"
+path = "src/main.rs"
+
+[dependencies]
+panedesk-core = { path = "../../crates/core" }
+panedesk-win32 = { path = "../../crates/win32" }
+windows.workspace = true

@@ -1,0 +1,298 @@
+use crate::model::{DesktopEntry, DisplayMonitorInfo, FenceRect};
+use std::cmp::Ordering;
+
+/// 基准（96 DPI）标题栏高度。
+pub const BASE_TITLE_HEIGHT: f32 = 38.0;
+/// 基准（96 DPI）内容区内边距。
+pub const BASE_CONTENT_PADDING: f32 = 12.0;
+/// 基准（96 DPI）单个图标单元格宽度。
+pub const BASE_CELL_WIDTH: f32 = 86.0;
+/// 基准（96 DPI）单个图标单元格高度。
+pub const BASE_CELL_HEIGHT: f32 = 92.0;
+/// 基准（96 DPI）图标渲染尺寸。
+pub const BASE_ICON_SIZE: f32 = 48.0;
+/// 拖拽网格吸附步长（像素）。
+pub const SNAP_GRID_SIZE: i32 = 16;
+/// 工作区边缘磁吸阈值（像素）。
+pub const EDGE_SNAP_THRESHOLD: i32 = 12;
+/// 盒子最小宽度（96 DPI）。
+pub const BASE_MIN_WIDTH: i32 = 180;
+/// 盒子最小展开高度（96 DPI）。
+pub const BASE_MIN_HEIGHT: i32 = 140;
+
+/// 需要从桌面盒子中自动忽略的系统内部文件名（小写）。
+const IGNORED_SYSTEM_NAMES: &[&str] = &["desktop.ini", "thumbs.db", "$recycle.bin"];
+
+/// 某个尺寸与 DPI 下的图标网格布局参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMetrics {
+    pub scale: f32,
+    pub title_height: f32,
+    pub padding: f32,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub icon_size: f32,
+    pub columns: usize,
+    pub content_width: f32,
+    pub content_height: f32,
+}
+
+/// 单个单元格的浮点矩形区域（客户区坐标）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    /// 判断指定点是否位于矩形内。
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    /// 返回矩形宽度。
+    pub fn width(&self) -> f32 {
+        self.right - self.left
+    }
+
+    /// 返回矩形高度。
+    pub fn height(&self) -> f32 {
+        self.bottom - self.top
+    }
+}
+
+/// 将 DPI 转换为缩放系数（以 96 DPI 为 1.0）。
+pub fn dpi_scale(dpi: u32) -> f32 {
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+/// 计算折叠状态下的窗口像素高度。
+pub fn collapsed_height(dpi: u32) -> i32 {
+    (BASE_TITLE_HEIGHT * dpi_scale(dpi)).round() as i32
+}
+
+/// 计算当前窗口尺寸与 DPI 对应的最小宽高约束。
+pub fn min_fence_size(dpi: u32) -> (i32, i32) {
+    let scale = dpi_scale(dpi);
+    (
+        (BASE_MIN_WIDTH as f32 * scale).round() as i32,
+        (BASE_MIN_HEIGHT as f32 * scale).round() as i32,
+    )
+}
+
+/// 根据客户区宽高和 DPI 计算图标网格度量信息。
+pub fn compute_grid_metrics(client_width: f32, client_height: f32, dpi: u32) -> GridMetrics {
+    let scale = dpi_scale(dpi);
+    let title_height = BASE_TITLE_HEIGHT * scale;
+    let padding = BASE_CONTENT_PADDING * scale;
+    let cell_width = BASE_CELL_WIDTH * scale;
+    let cell_height = BASE_CELL_HEIGHT * scale;
+    let icon_size = BASE_ICON_SIZE * scale;
+    // 为右侧滚动条预留细微空间，避免文字贴边
+    let inner_width = (client_width - padding * 2.0 - 4.0 * scale).max(cell_width);
+    let columns = (inner_width / cell_width).floor().max(1.0) as usize;
+    let content_height = (client_height - title_height).max(0.0);
+
+    GridMetrics {
+        scale,
+        title_height,
+        padding,
+        cell_width,
+        cell_height,
+        icon_size,
+        columns,
+        content_width: inner_width,
+        content_height,
+    }
+}
+
+/// 计算第 `index` 个条目在客户区中的矩形（已应用垂直滚动偏移）。
+pub fn item_rect_at(metrics: &GridMetrics, index: usize, scroll_y: f32) -> RectF {
+    let row = index / metrics.columns;
+    let col = index % metrics.columns;
+    let total_grid_width = metrics.columns as f32 * metrics.cell_width;
+    let extra_x = ((metrics.content_width - total_grid_width) * 0.5).max(0.0);
+    let left = metrics.padding + extra_x + col as f32 * metrics.cell_width;
+    let top = metrics.title_height + metrics.padding + row as f32 * metrics.cell_height - scroll_y;
+    RectF {
+        left,
+        top,
+        right: left + metrics.cell_width,
+        bottom: top + metrics.cell_height,
+    }
+}
+
+/// 计算内容总高度与最大垂直滚动偏移量。
+pub fn max_scroll_offset(metrics: &GridMetrics, item_count: usize) -> f32 {
+    if item_count == 0 {
+        return 0.0;
+    }
+    let rows = item_count.div_ceil(metrics.columns);
+    let total_height = metrics.padding * 2.0 + rows as f32 * metrics.cell_height;
+    (total_height - metrics.content_height).max(0.0)
+}
+
+/// 根据客户区鼠标坐标命中条目索引；若在标题栏或空白区域则返回 `None`。
+pub fn hit_test_item(
+    metrics: &GridMetrics,
+    item_count: usize,
+    scroll_y: f32,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
+    if y < metrics.title_height || item_count == 0 {
+        return None;
+    }
+    for index in 0..item_count {
+        let rect = item_rect_at(metrics, index, scroll_y);
+        if rect.contains(x, y) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// 判断指定文件名是否属于应隐藏的系统内部文件。
+pub fn is_ignored_system_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    IGNORED_SYSTEM_NAMES.contains(&lower.as_str())
+}
+
+/// 按“文件夹优先，其次名称不区分大小写”排序桌面条目。
+pub fn sort_entries(entries: &mut [DesktopEntry]) {
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => a
+            .display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    });
+}
+
+/// 对整数坐标执行网格吸附。
+fn snap_to_step(value: i32, step: i32) -> i32 {
+    if step <= 1 {
+        return value;
+    }
+    let remainder = value.rem_euclid(step);
+    if remainder * 2 >= step {
+        value + (step - remainder)
+    } else {
+        value - remainder
+    }
+}
+
+/// 对拖拽结束后的盒子位置执行 16px 网格吸附与工作区边缘 12px 磁吸。
+pub fn snap_rect_to_grid_and_edges(rect: FenceRect, work_area: FenceRect) -> FenceRect {
+    let mut x = snap_to_step(rect.x, SNAP_GRID_SIZE);
+    let mut y = snap_to_step(rect.y, SNAP_GRID_SIZE);
+
+    if (x - work_area.x).abs() <= EDGE_SNAP_THRESHOLD {
+        x = work_area.x;
+    } else if (x + rect.width - work_area.right()).abs() <= EDGE_SNAP_THRESHOLD {
+        x = work_area.right() - rect.width;
+    }
+
+    if (y - work_area.y).abs() <= EDGE_SNAP_THRESHOLD {
+        y = work_area.y;
+    } else if (y + rect.height - work_area.bottom()).abs() <= EDGE_SNAP_THRESHOLD {
+        y = work_area.bottom() - rect.height;
+    }
+
+    clamp_rect_to_work_area(FenceRect::new(x, y, rect.width, rect.height), work_area)
+}
+
+/// 将矩形夹紧在工作区可视范围内，避免盒子跑到屏幕外面。
+pub fn clamp_rect_to_work_area(rect: FenceRect, work_area: FenceRect) -> FenceRect {
+    let width = rect.width.min(work_area.width.max(1));
+    let height = rect.height.min(work_area.height.max(1));
+    let max_x = work_area.right() - width;
+    let max_y = work_area.bottom() - height;
+    let x = rect.x.clamp(work_area.x, max_x.max(work_area.x));
+    let y = rect.y.clamp(work_area.y, max_y.max(work_area.y));
+    FenceRect::new(x, y, width, height)
+}
+
+/// 从多个显示器中选出与目标矩形相交面积最大的工作区；无相交时返回主屏或首屏。
+pub fn select_work_area(monitors: &[DisplayMonitorInfo], rect: FenceRect) -> FenceRect {
+    if monitors.is_empty() {
+        return rect;
+    }
+    let best = monitors
+        .iter()
+        .max_by_key(|m| {
+            let ix = (rect.right().min(m.right) - rect.x.max(m.left)).max(0);
+            let iy = (rect.bottom().min(m.bottom) - rect.y.max(m.top)).max(0);
+            ix as i64 * iy as i64
+        })
+        .unwrap_or(&monitors[0]);
+    FenceRect::new(best.left, best.top, best.width(), best.height())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_metrics_and_hit_test() {
+        let metrics = compute_grid_metrics(380.0, 480.0, 96);
+        assert_eq!(metrics.columns, 4);
+
+        let first = item_rect_at(&metrics, 0, 0.0);
+        assert_eq!(
+            hit_test_item(&metrics, 6, 0.0, first.left + 10.0, first.top + 10.0),
+            Some(0)
+        );
+        // 标题栏区域不应命中图标
+        assert_eq!(hit_test_item(&metrics, 6, 0.0, 40.0, 10.0), None);
+        // 滚动后顶部偏移应正确反映到命中测试
+        let scrolled = item_rect_at(&metrics, 4, 20.0);
+        assert_eq!(
+            hit_test_item(&metrics, 6, 20.0, scrolled.left + 5.0, scrolled.top + 5.0),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn snap_and_clamp_work_area() {
+        let area = FenceRect::new(0, 0, 1920, 1040);
+        // 靠近右边缘时自动磁吸到右边界
+        let near_right = FenceRect::new(1920 - 380 - 8, 25, 380, 480);
+        let snapped = snap_rect_to_grid_and_edges(near_right, area);
+        assert_eq!(snapped.x, 1920 - 380);
+        assert_eq!(snapped.y, 32);
+
+        // 超出屏幕边界时夹紧在可视范围内
+        let out_of_bounds = FenceRect::new(-120, 900, 380, 480);
+        let clamped = clamp_rect_to_work_area(out_of_bounds, area);
+        assert_eq!(clamped.x, 0);
+        assert_eq!(clamped.y, 1040 - 480);
+    }
+
+    #[test]
+    fn filter_and_sort_entries() {
+        assert!(is_ignored_system_name("desktop.ini"));
+        assert!(is_ignored_system_name("Thumbs.db"));
+        assert!(!is_ignored_system_name("notes.txt"));
+
+        let mut items = vec![
+            DesktopEntry::new("zebra.txt".into(), "C:\\zebra.txt".into(), false),
+            DesktopEntry::new("Alpha.lnk".into(), "C:\\Alpha.lnk".into(), false),
+            DesktopEntry::new("Work".into(), "C:\\Work".into(), true),
+        ];
+        sort_entries(&mut items);
+
+        assert_eq!(items[0].display_name, "Work");
+        assert_eq!(items[1].display_name, "Alpha");
+        assert!(items[1].is_shortcut);
+        assert_eq!(items[2].display_name, "zebra.txt");
+    }
+}
