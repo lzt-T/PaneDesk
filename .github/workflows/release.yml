@@ -98,8 +98,11 @@ jobs:
           $portableSha = (Get-FileHash $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
 
           $prevTag = git describe --tags --abbrev=0 HEAD^ 2>$null
-          if ($LASTEXITCODE -eq 0 -and $prevTag) {
+          $hasPrevTag = ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag))
+          $global:LASTEXITCODE = 0
+          if ($hasPrevTag) {
             $notes = (git log "$prevTag..HEAD" --pretty=format:"- %s" --no-merges) -join "`n"
+            $global:LASTEXITCODE = 0
           } else {
             $notes = "PaneDesk v$version 发布"
           }
