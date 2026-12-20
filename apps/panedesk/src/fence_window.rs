@@ -5,12 +5,12 @@ use crate::renderer_draw::{RenderState, TitleButtonKind};
 use panedesk_core::layout::{
     collapsed_height, compute_grid_metrics, max_scroll_offset, min_fence_size,
 };
-use panedesk_core::model::{DesktopEntry, FenceConfig, FenceRect};
+use panedesk_core::model::{DesktopEntry, FenceConfig, FenceKind, FenceRect};
 use panedesk_win32::backdrop::apply_win11_glass;
 use panedesk_win32::desktop_layer::attach_to_desktop;
 use panedesk_win32::display::window_dpi;
 use panedesk_win32::icon_loader::IconLoader;
-use panedesk_win32::shell_items::list_folder_entries;
+use panedesk_win32::shell_items::{desktop_watch_dirs, list_folder_entries};
 use panedesk_win32::shell_ops::ActiveContextMenu;
 use panedesk_win32::watcher::DirWatcher;
 use std::cell::RefCell;
@@ -28,12 +28,32 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const FENCE_CLASS_NAME: PCWSTR = w!("PaneDeskPanelClass");
 
+/// 图标拖拽状态。
+#[derive(Debug, Clone, Copy)]
+pub struct DragState {
+    pub index: usize,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub active: bool,
+}
+
+/// 辅助扩展：快速判定 `FenceKind` 是否为桌面分组。
+pub trait FenceKindExt {
+    fn is_desktop_group(&self) -> bool;
+}
+
+impl FenceKindExt for FenceKind {
+    fn is_desktop_group(&self) -> bool {
+        matches!(self, FenceKind::DesktopGroup { .. })
+    }
+}
+
 /// 单个桌面分区盒子窗口的运行时实例。
 pub struct FenceWindow {
     pub id: String,
     pub hwnd: HWND,
     pub title: String,
-    pub folder_path: String,
+    pub kind: FenceKind,
     pub opacity: u8,
     pub collapsed: bool,
     /// 展开状态下的完整高度，用于折叠后双击恢复。
@@ -42,6 +62,7 @@ pub struct FenceWindow {
     pub scroll_y: f32,
     pub hovered_index: Option<usize>,
     pub selected_index: Option<usize>,
+    pub drag_state: Option<DragState>,
     pub header_hovered: bool,
     pub hovered_button: Option<TitleButtonKind>,
     pub tracking_leave: bool,
@@ -116,15 +137,25 @@ pub fn create_fence_window(
         }
     }
 
-    let entries = list_folder_entries(&config.folder_path);
-    let watcher = DirWatcher::watch(&config.folder_path, hwnd).ok();
+    let (entries, watcher) = match &config.kind {
+        FenceKind::DesktopGroup { .. } => {
+            let items = app.borrow().entries_for_desktop_group(&config.id);
+            let watch = DirWatcher::watch_dirs(&desktop_watch_dirs(), hwnd).ok();
+            (items, watch)
+        }
+        FenceKind::FolderPortal { folder_path } => {
+            let items = list_folder_entries(folder_path);
+            let watch = DirWatcher::watch(folder_path, hwnd).ok();
+            (items, watch)
+        }
+    };
     let icon_loader = IconLoader::new(hwnd);
 
     let instance = Rc::new(RefCell::new(FenceWindow {
         id: config.id.clone(),
         hwnd,
         title: config.title.clone(),
-        folder_path: config.folder_path.clone(),
+        kind: config.kind.clone(),
         opacity: config.opacity,
         collapsed: config.collapsed,
         expanded_height: config.rect.height.max(min_fence_size(dpi).1),
@@ -132,6 +163,7 @@ pub fn create_fence_window(
         scroll_y: 0.0,
         hovered_index: None,
         selected_index: None,
+        drag_state: None,
         header_hovered: false,
         hovered_button: None,
         tracking_leave: false,
@@ -142,7 +174,6 @@ pub fn create_fence_window(
         app,
     }));
 
-    // 以裸指针存入 GWLP_USERDATA，生命周期与窗口销毁同步
     let raw = Rc::into_raw(instance.clone()) as isize;
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw);
@@ -158,7 +189,7 @@ pub fn create_fence_window(
     Some(instance)
 }
 
-/// 切换折叠/展开状态（先释放 `RefCell` 借用再调用 `SetWindowPos`，防止同步窗口消息重入崩溃）。
+/// 切换折叠/展开状态（先释放 `RefCell` 借用再调用 `SetWindowPos`，防止重入崩溃）。
 pub fn toggle_collapse(rc_ref: &RefCell<FenceWindow>) {
     let (hwnd, width, target_h) = {
         let mut fence = rc_ref.borrow_mut();
@@ -226,12 +257,16 @@ pub fn apply_layout(rc_ref: &RefCell<FenceWindow>, rect: FenceRect, collapsed: b
 }
 
 impl FenceWindow {
-    /// 刷新目录内容并清理失效图标缓存与加载请求状态。
+    /// 刷新当前盒子条目并清理失效图标缓存（桌面分组盒读取全局虚拟分组桶）。
     pub fn refresh_entries(&mut self) {
-        self.entries = list_folder_entries(&self.folder_path);
+        self.entries = match &self.kind {
+            FenceKind::DesktopGroup { .. } => self.app.borrow().entries_for_desktop_group(&self.id),
+            FenceKind::FolderPortal { folder_path } => list_folder_entries(folder_path),
+        };
         self.renderer.prune_icons(&self.entries);
         self.icon_loader.reset();
         self.selected_index = None;
+        self.drag_state = None;
         self.clamp_scroll();
         request_repaint(self.hwnd);
     }
@@ -240,6 +275,7 @@ impl FenceWindow {
     pub fn paint(&mut self) {
         let dpi = window_dpi(self.hwnd);
         let (cw, ch) = client_rect_f(self.hwnd);
+        let dragging_index = self.drag_state.filter(|d| d.active).map(|d| d.index);
         let missing = {
             let state = RenderState {
                 title: &self.title,
@@ -249,6 +285,7 @@ impl FenceWindow {
                 scroll_y: self.scroll_y,
                 hovered_index: self.hovered_index,
                 selected_index: self.selected_index,
+                dragging_index,
                 header_hovered: self.header_hovered,
                 hovered_button: self.hovered_button,
             };

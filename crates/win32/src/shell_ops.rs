@@ -187,3 +187,58 @@ pub fn handle_dropped_files(hwnd: HWND, hdrop: HDROP, target_dir: &str, copy_mod
 
     count
 }
+
+/// 将单个本地文件或目录移动/复制到目标目录（支持撤销与系统冲突提示），返回操作后的目标路径。
+pub fn transfer_single_item(
+    hwnd: HWND,
+    source_path: &str,
+    target_dir: &str,
+    copy_mode: bool,
+) -> Option<String> {
+    let mut from_buf = to_wide_null(source_path);
+    from_buf.push(0);
+    let mut to_buf = to_wide_null(target_dir);
+    to_buf.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: if copy_mode { FO_COPY } else { FO_MOVE },
+        pFrom: PCWSTR(from_buf.as_ptr()),
+        pTo: PCWSTR(to_buf.as_ptr()),
+        fFlags: FOF_ALLOWUNDO.0 as u16,
+        ..Default::default()
+    };
+    let status = unsafe { SHFileOperationW(&mut op) };
+    if status != 0 || op.fAnyOperationsAborted.as_bool() {
+        return None;
+    }
+    let name = std::path::Path::new(source_path).file_name()?;
+    Some(
+        std::path::Path::new(target_dir)
+            .join(name)
+            .to_string_lossy()
+            .to_string(),
+    )
+}
+
+/// 解析 `HDROP` 中的全部文件路径列表并释放拖放句柄。
+pub fn collect_dropped_paths(hdrop: HDROP) -> Vec<String> {
+    let mut paths = Vec::new();
+    unsafe {
+        let file_count = DragQueryFileW(hdrop, u32::MAX, None);
+        for index in 0..file_count {
+            let len = DragQueryFileW(hdrop, index, None);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            DragQueryFileW(hdrop, index, Some(&mut buf));
+            let text = String::from_utf16_lossy(&buf[..len as usize]);
+            if !text.is_empty() {
+                paths.push(text);
+            }
+        }
+        DragFinish(hdrop);
+    }
+    paths
+}

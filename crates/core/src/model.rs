@@ -32,12 +32,42 @@ impl FenceRect {
     }
 }
 
+/// 桌面分组盒的自动归类规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoGroupRule {
+    /// 快捷方式、可执行程序与脚本。
+    Apps,
+    /// 文件夹。
+    Folders,
+    /// 文档、压缩包、图片等普通文件。
+    Files,
+    /// 兜底接收所有未被其他规则命中的桌面条目。
+    #[default]
+    CatchAll,
+    /// 仅接收用户手动拖入的条目。
+    ManualOnly,
+}
+
+/// 盒子的数据承载模式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FenceKind {
+    /// 托管 Windows 桌面虚拟分组（不移动物理文件）。
+    DesktopGroup {
+        #[serde(default)]
+        rule: AutoGroupRule,
+    },
+    /// 直接映射任意本地目录。
+    FolderPortal { folder_path: String },
+}
+
 /// 单个桌面分区盒子的持久化配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FenceConfig {
     pub id: String,
     pub title: String,
-    pub folder_path: String,
+    pub kind: FenceKind,
     pub rect: FenceRect,
     pub collapsed: bool,
     /// 背景不透明度（0~255），默认 140（约 55%）。
@@ -45,8 +75,27 @@ pub struct FenceConfig {
     pub opacity: u8,
 }
 
+impl FenceConfig {
+    /// 判断是否为桌面虚拟分组盒。
+    pub fn is_desktop_group(&self) -> bool {
+        matches!(self.kind, FenceKind::DesktopGroup { .. })
+    }
+
+    /// 若为文件夹映射盒，返回其映射目录路径。
+    pub fn portal_path(&self) -> Option<&str> {
+        match &self.kind {
+            FenceKind::FolderPortal { folder_path } => Some(folder_path.as_str()),
+            FenceKind::DesktopGroup { .. } => None,
+        }
+    }
+}
+
 fn default_opacity() -> u8 {
     140
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 单个显示器工作区信息，用于生成多屏拓扑签名与吸附边界。
@@ -86,8 +135,14 @@ pub struct AppConfig {
     pub version: u32,
     #[serde(default)]
     pub hidden_all: bool,
+    /// 是否隐藏 Windows 原生桌面图标并由 PaneDesk 统一接管展示。
+    #[serde(default = "default_true")]
+    pub host_native_desktop: bool,
     #[serde(default)]
     pub fences: Vec<FenceConfig>,
+    /// 手动归类映射表：规范化小写完整路径 -> 目标桌面分组盒 ID。
+    #[serde(default)]
+    pub desktop_assignments: BTreeMap<String, String>,
     /// 键为显示器拓扑签名，值为对应拓扑下各盒子的布局快照。
     #[serde(default)]
     pub snapshots: BTreeMap<String, Vec<FenceLayoutSnapshot>>,
@@ -95,14 +150,16 @@ pub struct AppConfig {
 
 impl AppConfig {
     /// 当前配置文件格式版本号。
-    pub const CURRENT_VERSION: u32 = 1;
+    pub const CURRENT_VERSION: u32 = 2;
 
     /// 创建空配置。
     pub fn empty() -> Self {
         Self {
             version: Self::CURRENT_VERSION,
             hidden_all: false,
+            host_native_desktop: true,
             fences: Vec::new(),
+            desktop_assignments: BTreeMap::new(),
             snapshots: BTreeMap::new(),
         }
     }

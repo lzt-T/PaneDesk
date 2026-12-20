@@ -2,21 +2,32 @@
 
 mod app_state;
 mod fence_events;
+mod fence_input;
+mod fence_menu;
 mod fence_window;
+mod rename_dialog;
 mod renderer;
 mod renderer_draw;
 mod tray;
+mod tray_wnd;
 
 use app_state::AppState;
+use panedesk_core::grouping::partition_desktop_entries;
 use panedesk_core::storage::create_default_config;
 use panedesk_win32::backdrop::has_composition_attribute_api;
-use panedesk_win32::desktop_layer::find_desktop_owner;
+use panedesk_win32::desktop_layer::{
+    find_desktop_listview, find_desktop_owner, is_native_desktop_icons_visible,
+    set_native_desktop_icons_visible,
+};
 use panedesk_win32::display::{enumerate_monitors, primary_work_area};
-use panedesk_win32::shell_items::{desktop_folder_path, extract_file_icon, list_folder_entries};
+use panedesk_win32::shell_items::{
+    desktop_folder_path, extract_file_icon, list_merged_desktop_entries, public_desktop_folder_path,
+};
 use panedesk_win32::{enable_per_monitor_dpi, init_com_sta};
 use fence_window::{create_fence_window, register_fence_class};
 use renderer::GraphicsContext;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::rc::Rc;
 use tray::create_tray_host;
@@ -31,16 +42,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--restore-desktop") {
+        let ok = set_native_desktop_icons_visible(true);
+        println!("[restore-desktop] Restored native desktop icons: {ok}");
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if args.iter().any(|a| a == "--self-check") {
-        let code = run_self_check();
-        std::process::exit(code);
+        std::process::exit(run_self_check());
     }
 
-    let dpi_ok = enable_per_monitor_dpi();
-    let _com = init_com_sta();
-    let _ = dpi_ok;
+    // 发生未预期 panic 时立即尝试恢复 Windows 原生桌面图标，防止用户桌面变空
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = set_native_desktop_icons_visible(true);
+        default_hook(info);
+    }));
 
-    // 单实例互斥锁，防止用户重复双击启动多个托盘实例
+    let _ = enable_per_monitor_dpi();
+    let _com = init_com_sta();
+
+    // 单实例互斥锁，防止重复启动多个托盘实例
     let _mutex = unsafe {
         let handle = CreateMutexW(None, false, w!("Local\\PaneDeskSingleInstanceMutex"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -72,7 +93,7 @@ fn main() {
     }
 }
 
-/// 无阻塞自检模式：验证 Win11 桌面挂载、持久亚克力 API、Shell 图标提取、Direct2D 首帧渲染及内存占用。
+/// 只读自检模式：验证桌面句柄、公共桌面合并、3 盒智能分组、异步图标提取与首帧渲染（不隐藏原桌面）。
 fn run_self_check() -> i32 {
     let dpi_ok = enable_per_monitor_dpi();
     let _com = init_com_sta();
@@ -90,21 +111,44 @@ fn run_self_check() -> i32 {
     );
 
     let owner = find_desktop_owner();
-    println!("[self-check] Desktop owner HWND: {:?}", owner.map(|h| h.0));
-    if owner.is_none() {
-        eprintln!("[self-check] ERROR: 未能探测到 Progman/WorkerW 桌面宿主句柄");
+    let listview = find_desktop_listview();
+    let lv_visible = is_native_desktop_icons_visible();
+    println!(
+        "[self-check] Desktop owner: {:?} | ListView: {:?} | ListView visible: {:?}",
+        owner.map(|h| h.0),
+        listview.map(|h| h.0),
+        lv_visible
+    );
+    if owner.is_none() || listview.is_none() {
+        eprintln!("[self-check] ERROR: 未能探测到完整的桌面宿主或 SysListView32 句柄");
         return 1;
     }
 
     let comp_api = has_composition_attribute_api();
     println!("[self-check] SetWindowCompositionAttribute available: {comp_api}");
 
-    let Some(desktop) = desktop_folder_path() else {
-        eprintln!("[self-check] ERROR: 未能获取用户桌面目录");
+    let user_desktop = desktop_folder_path().unwrap_or_default();
+    let public_desktop = public_desktop_folder_path().unwrap_or_default();
+    let entries = list_merged_desktop_entries();
+    println!(
+        "[self-check] User desktop: {user_desktop} | Public desktop: {public_desktop} | Merged entries: {}",
+        entries.len()
+    );
+
+    let dpi = monitors.first().map(|m| m.dpi).unwrap_or(96);
+    let default_cfg = create_default_config(work_area, dpi);
+    let buckets = partition_desktop_entries(&entries, &default_cfg.fences, &BTreeMap::new());
+    let summary: Vec<String> = default_cfg
+        .fences
+        .iter()
+        .map(|f| format!("{}={}", f.title, buckets.get(&f.id).map(Vec::len).unwrap_or(0)))
+        .collect();
+    let grouped_total: usize = buckets.values().map(Vec::len).sum();
+    println!("[self-check] Smart groups: {} | Total={grouped_total}", summary.join(", "));
+    if grouped_total != entries.len() {
+        eprintln!("[self-check] ERROR: 分组数量与桌面条目总数不一致");
         return 1;
-    };
-    let entries = list_folder_entries(&desktop);
-    println!("[self-check] Desktop path: {desktop} | Entries: {}", entries.len());
+    }
 
     let mut icon_ok = false;
     if let Some(first) = entries.first() {
@@ -116,13 +160,10 @@ fn run_self_check() -> i32 {
             );
             icon_ok = non_zero;
         }
-    } else if let Some(icon) = extract_file_icon(&desktop, 48) {
-        let non_zero = icon.bgra_premultiplied.iter().any(|&b| b != 0);
-        println!(
-            "[self-check] Extracted desktop folder icon: {}x{}, non_zero={non_zero}",
-            icon.width, icon.height
-        );
-        icon_ok = non_zero;
+    } else if !user_desktop.is_empty() {
+        icon_ok = extract_file_icon(&user_desktop, 48)
+            .map(|i| i.bgra_premultiplied.iter().any(|&b| b != 0))
+            .unwrap_or(false);
     }
     if !icon_ok {
         eprintln!("[self-check] ERROR: 图标提取失败或返回空像素");
@@ -140,8 +181,6 @@ fn run_self_check() -> i32 {
     let hinstance = hmodule.into();
     register_fence_class(hinstance);
 
-    let dpi = monitors.first().map(|m| m.dpi).unwrap_or(96);
-    let default_cfg = create_default_config(&desktop, work_area, dpi);
     let app = Rc::new(RefCell::new(AppState::new(gfx)));
     let Some(test_win) = create_fence_window(hinstance, app, &default_cfg.fences[0], false) else {
         eprintln!("[self-check] ERROR: 创建隐藏测试盒子窗口失败");
@@ -149,7 +188,6 @@ fn run_self_check() -> i32 {
     };
 
     test_win.borrow_mut().paint();
-    // 轮询短暂时间验证后台 STA 图标线程能成功回传并上传纹理
     let mut loaded = 0usize;
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(25));

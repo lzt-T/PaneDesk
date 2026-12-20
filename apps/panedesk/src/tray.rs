@@ -1,43 +1,53 @@
-use crate::app_state::AppState;
-use crate::fence_window::FenceWindow;
-use panedesk_core::model::{FenceConfig, FenceRect};
-use panedesk_win32::desktop_layer::{attach_to_desktop, taskbar_created_message};
+use crate::app_state::{AppState, DropItemPayload};
+use crate::fence_window::{apply_layout, create_fence_window, FenceKindExt, FenceWindow};
+use crate::rename_dialog::prompt_rename;
+use crate::tray_wnd::tray_wnd_proc;
+use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect};
+use panedesk_win32::desktop_layer::{
+    attach_to_desktop, taskbar_created_message, NativeDesktopGuard,
+};
 use panedesk_win32::display::{enumerate_monitors, primary_work_area};
 use panedesk_win32::shell_items::desktop_folder_path;
-use panedesk_win32::shell_ops::pick_folder_dialog;
+use panedesk_win32::shell_ops::{pick_folder_dialog, transfer_single_item};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, GWLP_USERDATA,
-    HWND_MESSAGE, IDI_APPLICATION, MF_STRING, SW_HIDE, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WNDCLASSEXW,
 };
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_COMMAND: u32 = WM_APP + 2;
 pub const WM_APP_REMOVE_FENCE: u32 = WM_APP + 3;
+pub const WM_APP_RENAME_FENCE: u32 = WM_APP + 4;
+pub const WM_APP_REFRESH_ALL: u32 = WM_APP + 5;
+pub const WM_APP_DROP_ITEM: u32 = WM_APP + 6;
 
 pub const CMD_TOGGLE_ALL: usize = 1001;
-pub const CMD_NEW_FOLDER_FENCE: usize = 1002;
+pub const CMD_TOGGLE_HOST_DESKTOP: usize = 1002;
 pub const CMD_NEW_DESKTOP_FENCE: usize = 1003;
-pub const CMD_REFRESH_ALL: usize = 1004;
-pub const CMD_EXIT: usize = 1005;
+pub const CMD_NEW_FOLDER_FENCE: usize = 1004;
+pub const CMD_RESET_SMART_GROUPS: usize = 1005;
+pub const CMD_REFRESH_ALL: usize = 1006;
+pub const CMD_EXIT: usize = 1007;
 
 const TRAY_CLASS_NAME: PCWSTR = w!("PaneDeskTrayHostClass");
 
-/// 系统托盘及应用级消息宿主状态。
+/// 系统托盘、原生桌面托管守卫及应用级消息宿主状态。
 pub struct TrayHost {
     pub hwnd: HWND,
     hinstance: HINSTANCE,
-    taskbar_created_msg: u32,
+    pub(crate) taskbar_created_msg: u32,
+    desktop_guard: NativeDesktopGuard,
     app: Rc<RefCell<AppState>>,
     fences: Vec<Rc<RefCell<FenceWindow>>>,
 }
@@ -82,6 +92,7 @@ pub fn create_tray_host(
         hwnd,
         hinstance,
         taskbar_created_msg: taskbar_created_message(),
+        desktop_guard: NativeDesktopGuard::new(),
         app,
         fences: Vec::new(),
     }));
@@ -92,7 +103,12 @@ pub fn create_tray_host(
     }
 
     add_tray_icon(hwnd);
-    host.borrow_mut().spawn_all_fences();
+    {
+        let mut h = host.borrow_mut();
+        h.spawn_all_fences();
+        let should_host = h.app.borrow().config.host_native_desktop;
+        h.desktop_guard.set_hidden(should_host);
+    }
     Some(host)
 }
 
@@ -104,12 +120,9 @@ impl TrayHost {
             (app.config.fences.clone(), app.config.hidden_all)
         };
         for cfg in &configs {
-            if let Some(win) = crate::fence_window::create_fence_window(
-                self.hinstance,
-                self.app.clone(),
-                cfg,
-                !hidden,
-            ) {
+            if let Some(win) =
+                create_fence_window(self.hinstance, self.app.clone(), cfg, !hidden)
+            {
                 self.fences.push(win);
             }
         }
@@ -126,14 +139,29 @@ impl TrayHost {
         }
     }
 
-    /// 刷新所有盒子中的文件条目。
+    /// 切换是否隐藏 Windows 原生桌面图标并由 PaneDesk 托管展示。
+    pub fn toggle_host_native_desktop(&mut self) {
+        let next = !self.app.borrow().config.host_native_desktop;
+        self.app.borrow_mut().set_host_native_desktop(next);
+        self.desktop_guard.set_hidden(next);
+    }
+
+    /// 恢复 Windows 原生桌面图标可见。
+    pub(crate) fn restore_native_desktop(&mut self) {
+        self.desktop_guard.restore();
+    }
+
+    /// 重新枚举桌面合并条目并刷新全部盒子。
     pub fn refresh_all(&self) {
+        self.app.borrow_mut().reload_desktop_cache();
         for fence in &self.fences {
-            fence.borrow_mut().refresh_entries();
+            if let Ok(mut win) = fence.try_borrow_mut() {
+                win.refresh_entries();
+            }
         }
     }
 
-    /// 通过原生对话框选择目录并创建新的文件夹映射盒（先释放借用避免模态消息循环重入）。
+    /// 通过原生对话框选择目录并创建新的文件夹映射盒（先释放借用防止模态重入）。
     pub fn add_folder_fence(host_ref: &RefCell<Self>) {
         let hwnd = match host_ref.try_borrow() {
             Ok(host) => host.hwnd,
@@ -148,26 +176,34 @@ impl TrayHost {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "文件夹".to_string());
         if let Ok(mut host) = host_ref.try_borrow_mut() {
-            host.add_fence_with_path(title, folder);
+            host.add_fence(title, FenceKind::FolderPortal { folder_path: folder });
         }
     }
 
-    /// 快速新建一个指向当前用户桌面的盒子。
-    pub fn add_desktop_fence(&mut self) {
-        let Some(folder) = desktop_folder_path() else {
-            return;
-        };
-        self.add_fence_with_path("桌面".to_string(), folder);
+    /// 快速新建一个仅接收手动拖入条目的桌面分组盒。
+    pub fn add_desktop_group_fence(&mut self) {
+        let index = self
+            .fences
+            .iter()
+            .filter(|f| f.borrow().kind.is_desktop_group())
+            .count()
+            + 1;
+        self.add_fence(
+            format!("分组 {index}"),
+            FenceKind::DesktopGroup {
+                rule: AutoGroupRule::ManualOnly,
+            },
+        );
     }
 
-    fn add_fence_with_path(&mut self, title: String, folder_path: String) {
+    fn add_fence(&mut self, title: String, kind: FenceKind) {
         let work = primary_work_area();
         let offset = (self.fences.len() as i32) * 28;
         let rect = FenceRect::new(
-            (work.x + 80 + offset).min(work.right() - 360),
-            (work.y + 80 + offset).min(work.bottom() - 420),
-            360,
-            420,
+            (work.x + 80 + offset).min(work.right() - 340),
+            (work.y + 80 + offset).min(work.bottom() - 400),
+            340,
+            400,
         );
         let id = format!(
             "fence-{}",
@@ -179,53 +215,137 @@ impl TrayHost {
         let cfg = FenceConfig {
             id,
             title,
-            folder_path,
+            kind,
             rect,
             collapsed: false,
             opacity: 140,
         };
         let hidden = self.app.borrow().config.hidden_all;
         self.app.borrow_mut().add_fence_config(cfg.clone());
-        if let Some(win) =
-            crate::fence_window::create_fence_window(self.hinstance, self.app.clone(), &cfg, !hidden)
-        {
+        if let Some(win) = create_fence_window(self.hinstance, self.app.clone(), &cfg, !hidden) {
             self.fences.push(win);
         }
     }
 
-    /// 根据 ID 移除并销毁指定盒子。
-    pub fn remove_fence(&mut self, id: &str) {
-        if let Some(pos) = self.fences.iter().position(|f| f.borrow().id == id) {
-            let win = self.fences.remove(pos);
-            win.borrow().destroy();
-            self.app.borrow_mut().remove_fence_config(id);
+    /// 重命名指定盒子（弹出轻量模态输入框前先释放借用）。
+    pub fn rename_fence_dialog(host_ref: &RefCell<Self>, id: &str) {
+        let ctx = host_ref.try_borrow().ok().and_then(|host| {
+            let win = host.fences.iter().find(|f| f.borrow().id == id)?;
+            let f = win.borrow();
+            Some((host.hinstance, f.hwnd, f.title.clone()))
+        });
+        let Some((hinstance, owner, current_title)) = ctx else {
+            return;
+        };
+        let Some(new_title) = prompt_rename(hinstance, owner, &current_title) else {
+            return;
+        };
+        if let Ok(host) = host_ref.try_borrow() {
+            host.app.borrow_mut().rename_fence(id, &new_title);
+            if let Some(win) = host.fences.iter().find(|f| f.borrow().id == id) {
+                if let Ok(mut f) = win.try_borrow_mut() {
+                    f.title = new_title;
+                    crate::fence_window::request_repaint(f.hwnd);
+                }
+            }
         }
     }
 
-    /// 处理显示器拓扑变化并恢复对应的布局快照。
-    fn handle_display_change(&self) {
+    /// 处理跨盒拖放：桌面分组之间仅改虚拟归类，拖向文件夹映射盒则执行真实文件移动。
+    pub fn handle_drop_item(&self, payload: DropItemPayload) {
+        let target = self
+            .fences
+            .iter()
+            .find(|f| f.borrow().hwnd == payload.target_hwnd)
+            .cloned();
+        let Some(target_win) = target else {
+            return;
+        };
+        let (target_id, target_kind, target_hwnd) = {
+            let f = target_win.borrow();
+            (f.id.clone(), f.kind.clone(), f.hwnd)
+        };
+        if target_id == payload.source_fence_id {
+            return;
+        }
+
+        match target_kind {
+            FenceKind::DesktopGroup { .. } => {
+                let source_is_group = self
+                    .fences
+                    .iter()
+                    .find(|f| f.borrow().id == payload.source_fence_id)
+                    .map(|f| f.borrow().kind.is_desktop_group())
+                    .unwrap_or(false);
+                if source_is_group {
+                    self.app
+                        .borrow_mut()
+                        .assign_desktop_item(&payload.item_path, &target_id);
+                } else if let Some(desktop_dir) = desktop_folder_path() {
+                    if let Some(dest) =
+                        transfer_single_item(target_hwnd, &payload.item_path, &desktop_dir, false)
+                    {
+                        self.app.borrow_mut().assign_desktop_item(&dest, &target_id);
+                    }
+                }
+                self.refresh_all();
+            }
+            FenceKind::FolderPortal { folder_path } => {
+                let _ = transfer_single_item(target_hwnd, &payload.item_path, &folder_path, false);
+                self.refresh_all();
+            }
+        }
+    }
+
+    /// 一键重置桌面分组为默认 3 盒智能布局（保留文件夹映射盒）。
+    pub fn reset_smart_groups(&mut self) {
+        let monitors = enumerate_monitors();
+        let work_area = primary_work_area();
+        let dpi = monitors.first().map(|m| m.dpi).unwrap_or(96);
+
+        for fence in self.fences.drain(..) {
+            fence.borrow().destroy();
+        }
+        self.app.borrow_mut().reset_smart_groups(work_area, dpi);
+        self.spawn_all_fences();
+        self.desktop_guard.set_hidden(true);
+    }
+
+    /// 根据 ID 移除并销毁指定盒子（刷新剩余桌面分组盒以承接回流条目）。
+    pub fn remove_fence(&mut self, id: &str) {
+        if !self.app.borrow_mut().remove_fence_config(id) {
+            return;
+        }
+        if let Some(pos) = self.fences.iter().position(|f| f.borrow().id == id) {
+            let win = self.fences.remove(pos);
+            win.borrow().destroy();
+        }
+        self.refresh_all();
+    }
+
+    pub(crate) fn handle_display_change(&self) {
         let monitors = enumerate_monitors();
         let restored = self.app.borrow_mut().on_displays_changed(&monitors);
         if restored {
             let configs = self.app.borrow().config.fences.clone();
             for cfg in configs {
                 if let Some(win) = self.fences.iter().find(|w| w.borrow().id == cfg.id) {
-                    crate::fence_window::apply_layout(win, cfg.rect, cfg.collapsed);
+                    apply_layout(win, cfg.rect, cfg.collapsed);
                 }
             }
         }
     }
 
-    /// `explorer.exe` 重启后重建托盘图标并重新将盒子挂载至新桌面。
-    fn handle_taskbar_created(&self) {
-        add_tray_icon(self.hwnd);
+    pub(crate) fn handle_taskbar_created(&self) {
         for fence in &self.fences {
             let _ = attach_to_desktop(fence.borrow().hwnd);
         }
+        self.desktop_guard.reapply();
     }
 
-    /// 关闭所有窗口并清理托盘图标。
+    /// 关闭所有窗口、恢复原生桌面图标并清理托盘图标。
     pub fn shutdown(&mut self) {
+        self.desktop_guard.restore();
         for fence in self.fences.drain(..) {
             fence.borrow().destroy();
         }
@@ -233,83 +353,37 @@ impl TrayHost {
     }
 }
 
-unsafe extern "system" fn tray_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayHost>;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let host_ref = &*ptr;
-    let taskbar_msg = host_ref
-        .try_borrow()
-        .map(|h| h.taskbar_created_msg)
-        .unwrap_or(0);
-
-    if taskbar_msg != 0 && msg == taskbar_msg {
-        if let Ok(host) = host_ref.try_borrow() {
-            host.handle_taskbar_created();
-        }
-        return LRESULT(0);
-    }
-
-    match msg {
-        WM_APP_TRAY => {
-            match lparam.0 as u32 {
-                WM_LBUTTONUP => {
-                    if let Ok(host) = host_ref.try_borrow() {
-                        host.toggle_all();
-                    }
-                }
-                WM_RBUTTONUP => show_tray_menu(hwnd, host_ref),
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_APP_COMMAND => {
-            execute_command(wparam.0, host_ref);
-            LRESULT(0)
-        }
-        WM_APP_REMOVE_FENCE => {
-            let id_box = Box::from_raw(lparam.0 as *mut String);
-            if let Ok(mut host) = host_ref.try_borrow_mut() {
-                host.remove_fence(&id_box);
-            }
-            LRESULT(0)
-        }
-        WM_DISPLAYCHANGE => {
-            if let Ok(host) = host_ref.try_borrow() {
-                host.handle_display_change();
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            remove_tray_icon(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Rc::from_raw(ptr);
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
+pub(crate) unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let hidden = host_ref.borrow().app.borrow().config.hidden_all;
+    let (hidden, host_desktop) = host_ref
+        .try_borrow()
+        .map(|h| {
+            let a = h.app.borrow();
+            (a.config.hidden_all, a.config.host_native_desktop)
+        })
+        .unwrap_or((false, true));
+
     let toggle_label = if hidden {
         w!("显示所有盒子")
     } else {
         w!("隐藏所有盒子")
     };
+    let host_flags = MF_STRING | if host_desktop { MF_CHECKED } else { MF_UNCHECKED };
+
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_ALL, toggle_label);
+    let _ = AppendMenuW(
+        menu,
+        host_flags,
+        CMD_TOGGLE_HOST_DESKTOP,
+        w!("托管原生桌面（隐藏桌面原图标）"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_DESKTOP_FENCE, w!("新建桌面分组盒"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER_FENCE, w!("新建文件夹盒子..."));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_DESKTOP_FENCE, w!("新建桌面盒子"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_SMART_GROUPS, w!("一键智能分类整理"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH_ALL, w!("刷新全部"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出"));
 
@@ -329,17 +403,27 @@ unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
     execute_command(cmd.0 as usize, host_ref);
 }
 
-fn execute_command(cmd: usize, host_ref: &RefCell<TrayHost>) {
+pub(crate) fn execute_command(cmd: usize, host_ref: &RefCell<TrayHost>) {
     match cmd {
         CMD_TOGGLE_ALL => {
             if let Ok(host) = host_ref.try_borrow() {
                 host.toggle_all();
             }
         }
-        CMD_NEW_FOLDER_FENCE => TrayHost::add_folder_fence(host_ref),
+        CMD_TOGGLE_HOST_DESKTOP => {
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.toggle_host_native_desktop();
+            }
+        }
         CMD_NEW_DESKTOP_FENCE => {
             if let Ok(mut host) = host_ref.try_borrow_mut() {
-                host.add_desktop_fence();
+                host.add_desktop_group_fence();
+            }
+        }
+        CMD_NEW_FOLDER_FENCE => TrayHost::add_folder_fence(host_ref),
+        CMD_RESET_SMART_GROUPS => {
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.reset_smart_groups();
             }
         }
         CMD_REFRESH_ALL => {
@@ -359,7 +443,7 @@ fn execute_command(cmd: usize, host_ref: &RefCell<TrayHost>) {
     }
 }
 
-fn add_tray_icon(hwnd: HWND) {
+pub(crate) fn add_tray_icon(hwnd: HWND) {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -378,7 +462,7 @@ fn add_tray_icon(hwnd: HWND) {
     }
 }
 
-fn remove_tray_icon(hwnd: HWND) {
+pub(crate) fn remove_tray_icon(hwnd: HWND) {
     let data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,

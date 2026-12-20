@@ -1,0 +1,106 @@
+use crate::tray::{
+    add_tray_icon, execute_command, remove_tray_icon, show_tray_menu, TrayHost, WM_APP_COMMAND,
+    WM_APP_DROP_ITEM, WM_APP_REFRESH_ALL, WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE, WM_APP_TRAY,
+};
+use crate::app_state::DropItemPayload;
+use std::cell::RefCell;
+use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW, GWLP_USERDATA,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP,
+};
+
+/// 托盘隐藏宿主窗口消息过程：负责托盘交互、跨盒拖放调度与关机/销毁时恢复原生桌面。
+pub(crate) unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayHost>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let host_ref = &*ptr;
+    let taskbar_msg = host_ref
+        .try_borrow()
+        .map(|h| h.taskbar_created_msg)
+        .unwrap_or(0);
+
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        add_tray_icon(hwnd);
+        if let Ok(host) = host_ref.try_borrow() {
+            host.handle_taskbar_created();
+        }
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_APP_TRAY => {
+            match lparam.0 as u32 {
+                WM_LBUTTONUP => {
+                    if let Ok(host) = host_ref.try_borrow() {
+                        host.toggle_all();
+                    }
+                }
+                WM_RBUTTONUP => show_tray_menu(hwnd, host_ref),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_COMMAND => {
+            execute_command(wparam.0, host_ref);
+            LRESULT(0)
+        }
+        WM_APP_REFRESH_ALL => {
+            if let Ok(host) = host_ref.try_borrow() {
+                host.refresh_all();
+            }
+            LRESULT(0)
+        }
+        WM_APP_REMOVE_FENCE => {
+            let id_box = Box::from_raw(lparam.0 as *mut String);
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.remove_fence(&id_box);
+            }
+            LRESULT(0)
+        }
+        WM_APP_RENAME_FENCE => {
+            let id_box = Box::from_raw(lparam.0 as *mut String);
+            TrayHost::rename_fence_dialog(host_ref, &id_box);
+            LRESULT(0)
+        }
+        WM_APP_DROP_ITEM => {
+            let payload = Box::from_raw(lparam.0 as *mut DropItemPayload);
+            if let Ok(host) = host_ref.try_borrow() {
+                host.handle_drop_item(*payload);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Ok(host) = host_ref.try_borrow() {
+                host.handle_display_change();
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.restore_native_desktop();
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.restore_native_desktop();
+            }
+            remove_tray_icon(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Rc::from_raw(ptr);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

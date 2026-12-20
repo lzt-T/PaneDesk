@@ -1,5 +1,10 @@
 use crate::layout::dpi_scale;
-use crate::model::{AppConfig, DisplayMonitorInfo, FenceConfig, FenceLayoutSnapshot, FenceRect};
+use crate::model::{
+    AppConfig, AutoGroupRule, DisplayMonitorInfo, FenceConfig, FenceKind, FenceLayoutSnapshot,
+    FenceRect,
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,31 +17,141 @@ pub fn default_config_path() -> PathBuf {
     base.join("PaneDesk").join("config.json")
 }
 
-/// 生成首次启动时的默认配置（包含一个位于主屏右上区域的「桌面」盒子）。
-pub fn create_default_config(desktop_path: &str, work_area: FenceRect, dpi: u32) -> AppConfig {
+/// 生成首次启动时的默认 3 盒智能桌面布局（常用软件 / 文件夹 / 文件与资料）。
+pub fn build_default_desktop_fences(work_area: FenceRect, dpi: u32) -> Vec<FenceConfig> {
     let scale = dpi_scale(dpi);
-    let width = (380.0 * scale).round() as i32;
-    let height = (480.0 * scale).round() as i32;
     let margin = (24.0 * scale).round() as i32;
-    let x = (work_area.right() - width - margin).max(work_area.x);
-    let y = work_area.y + margin;
+    let gap = (16.0 * scale).round() as i32;
+    let apps_w = (380.0 * scale).round() as i32;
+    let apps_h = (480.0 * scale).round() as i32;
+    let side_w = (320.0 * scale).round() as i32;
+    let side_h = (apps_h - gap) / 2;
+    let total_w = apps_w + gap + side_w;
 
+    let origin_x = (work_area.right() - total_w - margin).max(work_area.x);
+    let origin_y = work_area.y + margin;
+    let right_x = origin_x + apps_w + gap;
+
+    vec![
+        FenceConfig {
+            id: "group-apps".to_string(),
+            title: "常用软件".to_string(),
+            kind: FenceKind::DesktopGroup {
+                rule: AutoGroupRule::Apps,
+            },
+            rect: FenceRect::new(origin_x, origin_y, apps_w, apps_h),
+            collapsed: false,
+            opacity: 140,
+        },
+        FenceConfig {
+            id: "group-folders".to_string(),
+            title: "文件夹".to_string(),
+            kind: FenceKind::DesktopGroup {
+                rule: AutoGroupRule::Folders,
+            },
+            rect: FenceRect::new(right_x, origin_y, side_w, side_h),
+            collapsed: false,
+            opacity: 140,
+        },
+        FenceConfig {
+            id: "group-files".to_string(),
+            title: "文件与资料".to_string(),
+            kind: FenceKind::DesktopGroup {
+                rule: AutoGroupRule::CatchAll,
+            },
+            rect: FenceRect::new(right_x, origin_y + side_h + gap, side_w, apps_h - side_h - gap),
+            collapsed: false,
+            opacity: 140,
+        },
+    ]
+}
+
+/// 生成首次启动时的默认配置（自动启用原生桌面托管与 3 盒智能分组）。
+pub fn create_default_config(work_area: FenceRect, dpi: u32) -> AppConfig {
     let mut config = AppConfig::empty();
-    config.fences.push(FenceConfig {
-        id: "desktop-main".to_string(),
-        title: "桌面".to_string(),
-        folder_path: desktop_path.to_string(),
-        rect: FenceRect::new(x, y, width, height),
-        collapsed: false,
-        opacity: 140,
-    });
+    config.host_native_desktop = true;
+    config.fences = build_default_desktop_fences(work_area, dpi);
     config
 }
 
-/// 从指定路径加载配置；文件不存在或解析失败时返回错误供调用方决定回退默认配置。
-pub fn load_config(path: &Path) -> io::Result<AppConfig> {
+/// 保留用户自定义文件夹映射盒，一键重置桌面分组为 3 盒智能分类布局并清空手动覆盖表。
+pub fn reset_smart_desktop_layout(config: &mut AppConfig, work_area: FenceRect, dpi: u32) {
+    let portals: Vec<FenceConfig> = config
+        .fences
+        .iter()
+        .filter(|f| !f.is_desktop_group())
+        .cloned()
+        .collect();
+    let mut next = build_default_desktop_fences(work_area, dpi);
+    next.extend(portals);
+    config.fences = next;
+    config.desktop_assignments.clear();
+    config.host_native_desktop = true;
+}
+
+/// 旧版 V1 配置结构，用于启动时无损迁移至 V2 智能多盒格式。
+#[derive(Deserialize)]
+struct LegacyFenceConfig {
+    id: String,
+    title: String,
+    folder_path: String,
+    rect: FenceRect,
+    collapsed: bool,
+    #[serde(default = "default_legacy_opacity")]
+    opacity: u8,
+}
+
+#[derive(Deserialize)]
+struct LegacyAppConfig {
+    #[serde(default)]
+    hidden_all: bool,
+    #[serde(default)]
+    fences: Vec<LegacyFenceConfig>,
+    #[serde(default)]
+    snapshots: BTreeMap<String, Vec<FenceLayoutSnapshot>>,
+}
+
+fn default_legacy_opacity() -> u8 {
+    140
+}
+
+/// 从指定路径加载配置；兼容旧版 V1 格式并平滑迁移至 V2。
+pub fn load_config(path: &Path, work_area: FenceRect, dpi: u32) -> io::Result<AppConfig> {
     let raw = fs::read_to_string(path)?;
-    serde_json::from_str(&raw).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if cfg.version >= AppConfig::CURRENT_VERSION {
+            return Ok(cfg);
+        }
+    }
+
+    let legacy: LegacyAppConfig =
+        serde_json::from_str(&raw).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let mut migrated = AppConfig {
+        version: AppConfig::CURRENT_VERSION,
+        hidden_all: legacy.hidden_all,
+        host_native_desktop: true,
+        fences: build_default_desktop_fences(work_area, dpi),
+        desktop_assignments: BTreeMap::new(),
+        snapshots: legacy.snapshots,
+    };
+
+    // 将旧版非默认“桌面”目录盒保留为文件夹映射盒
+    for old in legacy.fences {
+        if old.id == "desktop-main" {
+            continue;
+        }
+        migrated.fences.push(FenceConfig {
+            id: old.id,
+            title: old.title,
+            kind: FenceKind::FolderPortal {
+                folder_path: old.folder_path,
+            },
+            rect: old.rect,
+            collapsed: old.collapsed,
+            opacity: old.opacity,
+        });
+    }
+    Ok(migrated)
 }
 
 /// 使用原子替换方式保存配置：先写同目录 `.tmp` 文件再覆盖目标文件，避免断电/崩溃损坏配置。
@@ -102,23 +217,49 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn atomic_save_and_load_roundtrip() {
+    fn temp_config_path() -> (PathBuf, PathBuf) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("panedesk-test-{nonce}"));
         let path = dir.join("config.json");
+        (dir, path)
+    }
 
-        let config = create_default_config(
-            "C:\\Users\\Demo\\Desktop",
-            FenceRect::new(0, 0, 1920, 1040),
-            96,
-        );
+    #[test]
+    fn atomic_save_and_load_roundtrip() {
+        let (dir, path) = temp_config_path();
+        let config = create_default_config(FenceRect::new(0, 0, 1920, 1040), 96);
+        assert_eq!(config.fences.len(), 3);
+        assert!(config.host_native_desktop);
+
         save_config_atomic(&path, &config).unwrap();
-        let loaded = load_config(&path).unwrap();
+        let loaded = load_config(&path, FenceRect::new(0, 0, 1920, 1040), 96).unwrap();
         assert_eq!(loaded, config);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_config_migrates_preserving_portals() {
+        let (dir, path) = temp_config_path();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+          "version": 1,
+          "hidden_all": false,
+          "fences": [
+            { "id": "desktop-main", "title": "桌面", "folder_path": "D:\\desktop", "rect": { "x": 100, "y": 20, "width": 380, "height": 480 }, "collapsed": false, "opacity": 140 },
+            { "id": "fence-1", "title": "下载", "folder_path": "D:\\Downloads", "rect": { "x": 20, "y": 20, "width": 360, "height": 420 }, "collapsed": false, "opacity": 150 }
+          ],
+          "snapshots": {}
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+
+        let loaded = load_config(&path, FenceRect::new(0, 0, 1920, 1040), 96).unwrap();
+        assert_eq!(loaded.version, AppConfig::CURRENT_VERSION);
+        assert_eq!(loaded.fences.len(), 4);
+        assert_eq!(loaded.fences[3].portal_path(), Some("D:\\Downloads"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -149,7 +290,7 @@ mod tests {
         let sig_dual = build_display_signature(&dual);
         assert_ne!(sig_single, sig_dual);
 
-        let mut cfg = create_default_config("C:\\Desktop", FenceRect::new(0, 0, 1920, 1040), 96);
+        let mut cfg = create_default_config(FenceRect::new(0, 0, 1920, 1040), 96);
         let original_rect = cfg.fences[0].rect;
         record_snapshot(&mut cfg, &sig_single);
 

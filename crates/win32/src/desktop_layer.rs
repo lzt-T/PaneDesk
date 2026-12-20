@@ -1,17 +1,20 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetParent, RegisterWindowMessageW, SetWindowLongPtrW,
-    SetWindowPos, GWLP_HWNDPARENT, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    EnumWindows, FindWindowExW, FindWindowW, GetParent, IsWindowVisible, RegisterWindowMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_BOTTOM, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
 };
 
-/// 探测桌面图标宿主窗口句柄（兼容 Win10 与 Win11 24H2 的 Progman / WorkerW 结构）。
-pub fn find_desktop_owner() -> Option<HWND> {
+/// 探测桌面图标视图 `SHELLDLL_DefView` 句柄（兼容 Win10 与 Win11 24H2）。
+pub fn find_desktop_defview() -> Option<HWND> {
     unsafe {
         let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
         // Win11 24H2 中 SHELLDLL_DefView 通常直接挂在 Progman 下
-        if FindWindowExW(progman, None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
-            return Some(progman);
+        if let Ok(defview) = FindWindowExW(progman, None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
+            if !defview.0.is_null() {
+                return Some(defview);
+            }
         }
 
         // 旧版结构中 SHELLDLL_DefView 位于某个顶层 WorkerW 下
@@ -19,23 +22,109 @@ pub fn find_desktop_owner() -> Option<HWND> {
         let lparam = LPARAM((&mut found as *mut HWND) as isize);
         let _ = EnumWindows(Some(enum_workerw_proc), lparam);
         if !found.0.is_null() {
-            if let Ok(parent) = GetParent(found) {
+            return Some(found);
+        }
+        None
+    }
+}
+
+/// 探测桌面图标宿主窗口句柄（作为 PaneDesk 盒子的 Owner 窗口）。
+pub fn find_desktop_owner() -> Option<HWND> {
+    unsafe {
+        if let Some(defview) = find_desktop_defview() {
+            if let Ok(parent) = GetParent(defview) {
                 if !parent.0.is_null() {
                     return Some(parent);
                 }
             }
-            return Some(found);
+            return Some(defview);
         }
+        FindWindowW(w!("Progman"), PCWSTR::null()).ok()
+    }
+}
 
-        Some(progman)
+/// 探测 Windows 原生桌面图标列表 `SysListView32` 句柄。
+pub fn find_desktop_listview() -> Option<HWND> {
+    let defview = find_desktop_defview()?;
+    unsafe {
+        FindWindowExW(defview, None, w!("SysListView32"), PCWSTR::null())
+            .ok()
+            .filter(|h| !h.0.is_null())
+    }
+}
+
+/// 查询当前 Windows 原生桌面图标是否可见。
+pub fn is_native_desktop_icons_visible() -> Option<bool> {
+    let lv = find_desktop_listview()?;
+    unsafe { Some(IsWindowVisible(lv).as_bool()) }
+}
+
+/// 显隐 Windows 原生桌面图标列表（仅切换窗口可见性，不修改注册表与用户文件）。
+pub fn set_native_desktop_icons_visible(visible: bool) -> bool {
+    let Some(lv) = find_desktop_listview() else {
+        return false;
+    };
+    unsafe {
+        let _ = ShowWindow(lv, if visible { SW_SHOW } else { SW_HIDE });
+    }
+    true
+}
+
+/// 原生桌面隐藏状态守卫：实例销毁时自动恢复 Windows 原生桌面图标显示。
+pub struct NativeDesktopGuard {
+    hidden: bool,
+}
+
+impl NativeDesktopGuard {
+    /// 创建默认未隐藏状态的守卫。
+    pub fn new() -> Self {
+        Self { hidden: false }
+    }
+
+    /// 切换是否由 PaneDesk 托管并隐藏原生桌面图标。
+    pub fn set_hidden(&mut self, hide: bool) -> bool {
+        let ok = set_native_desktop_icons_visible(!hide);
+        if ok {
+            self.hidden = hide;
+        }
+        ok
+    }
+
+    /// 按当前托管状态重新同步至系统（用于 `explorer.exe` 重启后恢复状态）。
+    pub fn reapply(&self) {
+        if self.hidden {
+            let _ = set_native_desktop_icons_visible(false);
+        }
+    }
+
+    /// 立即恢复原生桌面图标可见并解除隐藏标记。
+    pub fn restore(&mut self) {
+        if self.hidden {
+            let _ = set_native_desktop_icons_visible(true);
+            self.hidden = false;
+        }
+    }
+}
+
+impl Default for NativeDesktopGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NativeDesktopGuard {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 
 unsafe extern "system" fn enum_workerw_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
-        let out = &mut *(lparam.0 as *mut HWND);
-        *out = hwnd;
-        return BOOL(0);
+    if let Ok(defview) = FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
+        if !defview.0.is_null() {
+            let out = &mut *(lparam.0 as *mut HWND);
+            *out = defview;
+            return BOOL(0);
+        }
     }
     BOOL(1)
 }

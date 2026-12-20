@@ -31,6 +31,7 @@ pub struct RenderState<'a> {
     pub scroll_y: f32,
     pub hovered_index: Option<usize>,
     pub selected_index: Option<usize>,
+    pub dragging_index: Option<usize>,
     pub header_hovered: bool,
     pub hovered_button: Option<TitleButtonKind>,
 }
@@ -96,7 +97,12 @@ pub(crate) unsafe fn draw_title_bar(
     } else {
         width - 14.0 * scale
     };
-    let text_wide: Vec<u16> = state.title.encode_utf16().collect();
+    let display_title = if state.entries.is_empty() {
+        state.title.to_string()
+    } else {
+        format!("{}  {}", state.title, state.entries.len())
+    };
+    let text_wide: Vec<u16> = display_title.encode_utf16().collect();
     let rect = rect_f(
         14.0 * scale,
         0.0,
@@ -224,7 +230,8 @@ pub(crate) unsafe fn draw_items(
     metrics: &GridMetrics,
 ) {
     let scale = metrics.scale;
-    let clip = rect_f(0.0, metrics.title_height + 1.0, width, height - 2.0);
+    // 顶部裁剪区留出 4px 呼吸缓冲，避免滚动时图标和文字紧贴分隔线被硬切
+    let clip = rect_f(0.0, metrics.title_height + 4.0 * scale, width, height - 2.0);
     target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     let hover_brush = target
@@ -285,11 +292,14 @@ pub(crate) unsafe fn draw_items(
             icon_top + metrics.icon_size,
         );
 
+        let is_dragging = state.dragging_index == Some(index);
+        let item_opacity = if is_dragging { 0.45 } else { 1.0 };
+
         if let Some(bitmap) = icons.get(&entry.full_path) {
             target.DrawBitmap(
                 bitmap,
                 Some(&icon_rect),
-                1.0,
+                item_opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );

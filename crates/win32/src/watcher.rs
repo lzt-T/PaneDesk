@@ -9,14 +9,19 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 /// 目录发生变更时通知对应盒子窗口刷新的自定义消息。
 pub const WM_APP_REFRESH_DIR: u32 = WM_APP + 10;
 
-/// 单个目录的防抖监听器，销毁时自动停止监听。
+/// 一个或多个目录的防抖监听器，销毁时自动停止监听。
 pub struct DirWatcher {
     _watcher: RecommendedWatcher,
 }
 
 impl DirWatcher {
-    /// 启动对指定目录的非递归监听，并在 200ms 防抖后向目标窗口投递刷新消息。
+    /// 启动对单个目录的非递归监听，并在 200ms 防抖后向目标窗口投递刷新消息。
     pub fn watch(dir: &str, hwnd: HWND) -> notify::Result<Self> {
+        Self::watch_dirs(&[dir.to_string()], hwnd)
+    }
+
+    /// 同时监听多个目录（如用户桌面与公共桌面），合并 200ms 防抖通知目标窗口刷新。
+    pub fn watch_dirs(dirs: &[String], hwnd: HWND) -> notify::Result<Self> {
         let hwnd_raw = hwnd.0 as isize;
         let (tx, rx) = mpsc::channel::<()>();
 
@@ -25,7 +30,12 @@ impl DirWatcher {
                 let _ = tx.send(());
             }
         })?;
-        watcher.watch(Path::new(dir), RecursiveMode::NonRecursive)?;
+        for dir in dirs {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                let _ = watcher.watch(path, RecursiveMode::NonRecursive);
+            }
+        }
 
         thread::Builder::new()
             .name("panedesk-watch".to_string())
