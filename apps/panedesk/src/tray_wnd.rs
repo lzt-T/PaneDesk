@@ -4,14 +4,19 @@ use crate::tray::{
     WM_APP_DRAG_CANCEL, WM_APP_DRAG_END, WM_APP_DRAG_MOVE, WM_APP_DRAG_START, WM_APP_REFRESH_ALL,
     WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE, WM_APP_TRAY,
 };
+use crate::updater::{
+    CheckOutcome, DownloadOutcome, NIN_BALLOONUSERCLICK_MSG, TIMER_UPDATE_DAILY,
+    TIMER_UPDATE_INIT, UPDATE_DAILY_INTERVAL_MS, WM_APP_UPDATE_CHECK_DONE,
+    WM_APP_UPDATE_DOWNLOAD_DONE,
+};
 use panedesk_win32::desktop_layer::set_native_desktop_icons_visible;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW,
-    GWLP_USERDATA, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_QUERYENDSESSION, WM_RBUTTONUP,
+    DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, PostQuitMessage, SetTimer,
+    SetWindowLongPtrW, GWLP_USERDATA, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
 };
 
 /// 托盘隐藏宿主窗口消息过程：负责托盘交互、跨盒拖放调度与关机/销毁时恢复原生桌面。
@@ -48,6 +53,7 @@ pub(crate) unsafe extern "system" fn tray_wnd_proc(
                     }
                 }
                 WM_RBUTTONUP => show_tray_menu(hwnd, host_ref),
+                NIN_BALLOONUSERCLICK_MSG => TrayHost::handle_balloon_click(host_ref),
                 _ => {}
             }
             LRESULT(0)
@@ -103,6 +109,30 @@ pub(crate) unsafe extern "system" fn tray_wnd_proc(
             if let Ok(mut host) = host_ref.try_borrow_mut() {
                 host.handle_drag_cancel();
             }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_UPDATE_INIT {
+                let _ = KillTimer(hwnd, TIMER_UPDATE_INIT);
+                let _ = SetTimer(hwnd, TIMER_UPDATE_DAILY, UPDATE_DAILY_INTERVAL_MS, None);
+                if let Ok(mut host) = host_ref.try_borrow_mut() {
+                    host.updater.trigger_check(hwnd, false);
+                }
+            } else if wparam.0 == TIMER_UPDATE_DAILY {
+                if let Ok(mut host) = host_ref.try_borrow_mut() {
+                    host.updater.trigger_check(hwnd, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_CHECK_DONE => {
+            let outcome = Box::from_raw(lparam.0 as *mut CheckOutcome);
+            TrayHost::handle_update_check_done(host_ref, *outcome);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_DOWNLOAD_DONE => {
+            let outcome = Box::from_raw(lparam.0 as *mut DownloadOutcome);
+            TrayHost::handle_update_download_done(host_ref, *outcome);
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {

@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Resolve and validate version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "无法从 Cargo.toml 解析工作区版本号"
+          }
+          $cargoVersion = $matches[1]
+
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tag = "${{ github.ref_name }}"
+            $tagVersion = $tag.TrimStart('v')
+            if ($tagVersion -ne $cargoVersion) {
+              throw "标签版本 ($tagVersion) 与 Cargo.toml 版本 ($cargoVersion) 不一致"
+            }
+            $version = $tagVersion
+            $isTag = "true"
+          } else {
+            $version = $cargoVersion
+            $isTag = "false"
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "is_tag=$isTag" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved version: $version (is_tag=$isTag)"
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin panedesk
+
+      - name: Build installer and portable packages
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $defaultPath)) {
+              throw "未找到 Inno Setup 6 (ISCC.exe)"
+            }
+            $env:Path = "$(Split-Path $defaultPath -Parent);$env:Path"
+          }
+
+          iscc "/DAppVersion=$version" installer\panedesk.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup 打包失败"
+          }
+
+          $exeOut = "dist\panedesk-$version-x64.exe"
+          Copy-Item "target\release\panedesk.exe" $exeOut -Force
+
+          $zipOut = "dist\PaneDesk-$version-portable.zip"
+          Compress-Archive -Path "target\release\panedesk.exe" -DestinationPath $zipOut -Force
+
+          $setupOut = "dist\PaneDesk-Setup-$version.exe"
+          $installerSha = (Get-FileHash $setupOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableSha = (Get-FileHash $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $prevTag = git describe --tags --abbrev=0 HEAD^ 2>$null
+          if ($LASTEXITCODE -eq 0 -and $prevTag) {
+            $notes = (git log "$prevTag..HEAD" --pretty=format:"- %s" --no-merges) -join "`n"
+          } else {
+            $notes = "PaneDesk v$version 发布"
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "PaneDesk v$version 发布"
+          }
+
+          $manifest = [ordered]@{
+            version          = $version
+            notes            = $notes
+            installer_url    = "https://github.com/$repo/releases/download/v$version/PaneDesk-Setup-$version.exe"
+            installer_sha256 = $installerSha
+            portable_url     = "https://github.com/$repo/releases/download/v$version/panedesk-$version-x64.exe"
+            portable_sha256  = $portableSha
+          }
+          $json = $manifest | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\latest.json"), $json, [System.Text.UTF8Encoding]::new($false))
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_tag == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/PaneDesk-Setup-*.exe
+            dist/PaneDesk-*-portable.zip
+            dist/panedesk-*-x64.exe
+            dist/latest.json
+
+      - name: Upload workflow artifacts
+        if: steps.meta.outputs.is_tag != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: panedesk-dist-${{ steps.meta.outputs.version }}
+          path: dist/*

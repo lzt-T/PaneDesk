@@ -13,6 +13,7 @@ mod renderer;
 mod renderer_draw;
 mod tray;
 mod tray_wnd;
+mod updater;
 
 use app_state::AppState;
 use panedesk_core::grouping::partition_desktop_entries;
@@ -36,7 +37,7 @@ use std::mem::size_of;
 use std::rc::Rc;
 use tray::create_tray_host;
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
@@ -65,14 +66,12 @@ fn main() {
     let _ = enable_per_monitor_dpi();
     let _com = init_com_sta();
     let _ = enable_system_menu_theme();
+    cleanup_stale_old_exe();
 
-    // 单实例互斥锁，防止重复启动多个托盘实例
-    let _mutex = unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\PaneDeskSingleInstanceMutex"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
-        }
-        handle
+    // 单实例互斥锁：升级重启（--relaunch）时最多等待 5 秒以便旧实例完成桌面恢复并释放句柄
+    let relaunch = args.iter().any(|a| a == "--relaunch");
+    let Some(_mutex) = acquire_single_instance_mutex(relaunch) else {
+        return;
     };
 
     let Ok(hmodule) = (unsafe { GetModuleHandleW(None) }) else {
@@ -99,6 +98,38 @@ fn main() {
         }
     }
     uninstall_console_ctrl_handler();
+}
+
+/// 清理便携版原地更新留下的旧版本备份文件 `<exe>.old`。
+fn cleanup_stale_old_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// 获取单实例互斥锁；`wait_for_exit` 为真时最多重试 5 秒等待旧实例退出。
+fn acquire_single_instance_mutex(wait_for_exit: bool) -> Option<HANDLE> {
+    let attempts = if wait_for_exit { 50 } else { 1 };
+    for i in 0..attempts {
+        let Ok(handle) =
+            (unsafe { CreateMutexW(None, false, w!("Local\\PaneDeskSingleInstanceMutex")) })
+        else {
+            return None;
+        };
+        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            return Some(handle);
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if i + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    None
 }
 
 /// 只读自检模式：验证桌面句柄、公共桌面合并、3 盒智能分组、异步图标提取与首帧渲染（不隐藏原桌面）。

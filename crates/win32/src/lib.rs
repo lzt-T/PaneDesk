@@ -1,6 +1,8 @@
+pub mod autostart;
 pub mod backdrop;
 pub mod desktop_layer;
 pub mod display;
+pub mod http_update;
 pub mod icon_loader;
 pub mod shell_items;
 pub mod shell_ops;

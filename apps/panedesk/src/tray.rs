@@ -3,7 +3,13 @@ use crate::drag_session::{DragSession, DragStartPayload};
 use crate::fence_window::{apply_layout, create_fence_window, FenceKindExt, FenceWindow};
 use crate::rename_dialog::prompt_rename;
 use crate::tray_wnd::tray_wnd_proc;
+use crate::updater::{
+    confirm_update_dialog, launch_update_and_prepare_exit, show_info_box, show_warn_box,
+    CheckOutcome, CheckUiAction, DownloadOutcome, DownloadUiAction, UpdateManager,
+    TIMER_UPDATE_DAILY, TIMER_UPDATE_INIT, UPDATE_INIT_DELAY_MS,
+};
 use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect};
+use panedesk_win32::autostart::{is_autostart_enabled, set_autostart_enabled};
 use panedesk_win32::backdrop::allow_dark_mode_for_window;
 use panedesk_win32::desktop_layer::{
     attach_to_desktop, set_native_desktop_icons_visible, taskbar_created_message,
@@ -16,15 +22,18 @@ use std::mem::size_of;
 use std::rc::Rc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
-    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, IDI_APPLICATION, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetSystemMetrics, KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TrackPopupMenuEx, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXSMICON,
+    SM_CYSMICON, SW_HIDE, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -44,6 +53,8 @@ pub const CMD_NEW_FOLDER_FENCE: usize = 1004;
 pub const CMD_RESET_SMART_GROUPS: usize = 1005;
 pub const CMD_REFRESH_ALL: usize = 1006;
 pub const CMD_EXIT: usize = 1007;
+pub const CMD_TOGGLE_AUTOSTART: usize = 1008;
+pub const CMD_UPDATE_ACTION: usize = 1009;
 
 const TRAY_CLASS_NAME: PCWSTR = w!("PaneDeskTrayHostClass");
 
@@ -56,6 +67,7 @@ pub struct TrayHost {
     app: Rc<RefCell<AppState>>,
     fences: Vec<Rc<RefCell<FenceWindow>>>,
     drag_session: DragSession,
+    pub(crate) updater: UpdateManager,
 }
 
 /// 创建隐藏宿主窗口与系统托盘图标，并拉起所有持久化盒子窗口。
@@ -104,6 +116,7 @@ pub fn create_tray_host(
         app,
         fences: Vec::new(),
         drag_session: DragSession::new(hinstance),
+        updater: UpdateManager::new(),
     }));
 
     let raw = Rc::into_raw(host.clone()) as isize;
@@ -112,6 +125,9 @@ pub fn create_tray_host(
     }
 
     add_tray_icon(hwnd);
+    unsafe {
+        let _ = SetTimer(hwnd, TIMER_UPDATE_INIT, UPDATE_INIT_DELAY_MS, None);
+    }
     {
         let mut h = host.borrow_mut();
         h.spawn_all_fences();
@@ -331,6 +347,10 @@ impl TrayHost {
 
     /// 关闭所有窗口、恢复原生桌面图标并清理托盘图标。
     pub fn shutdown(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_UPDATE_INIT);
+            let _ = KillTimer(self.hwnd, TIMER_UPDATE_DAILY);
+        }
         self.drag_session.destroy();
         self.desktop_guard.restore();
         for fence in self.fences.drain(..) {
@@ -338,19 +358,111 @@ impl TrayHost {
         }
         remove_tray_icon(self.hwnd);
     }
+
+    /// 响应托盘菜单中的更新项（先释放借用，防止模态确认框重入）。
+    pub(crate) fn handle_update_menu_click(host_ref: &RefCell<Self>) {
+        let snapshot = host_ref
+            .try_borrow()
+            .ok()
+            .map(|h| (h.hwnd, h.updater.available_manifest()));
+        let Some((hwnd, available)) = snapshot else {
+            return;
+        };
+        if let Some(manifest) = available {
+            Self::prompt_and_start_download(host_ref, hwnd, manifest);
+        } else if let Ok(mut host) = host_ref.try_borrow_mut() {
+            host.updater.trigger_check(hwnd, true);
+        }
+    }
+
+    /// 响应点击托盘更新气泡通知。
+    pub(crate) fn handle_balloon_click(host_ref: &RefCell<Self>) {
+        let snapshot = host_ref
+            .try_borrow()
+            .ok()
+            .and_then(|h| h.updater.available_manifest().map(|m| (h.hwnd, m)));
+        if let Some((hwnd, manifest)) = snapshot {
+            Self::prompt_and_start_download(host_ref, hwnd, manifest);
+        }
+    }
+
+    /// 处理后台检查更新完成消息（在释放借用后弹出模态提示）。
+    pub(crate) fn handle_update_check_done(host_ref: &RefCell<Self>, outcome: CheckOutcome) {
+        let next = host_ref.try_borrow_mut().ok().map(|mut h| {
+            let hwnd = h.hwnd;
+            (hwnd, h.updater.handle_check_done(hwnd, outcome))
+        });
+        let Some((hwnd, action)) = next else {
+            return;
+        };
+        match action {
+            CheckUiAction::None => {}
+            CheckUiAction::ConfirmUpdate(manifest) => {
+                Self::prompt_and_start_download(host_ref, hwnd, manifest);
+            }
+            CheckUiAction::ShowInfo { title, message } => show_info_box(hwnd, title, &message),
+            CheckUiAction::ShowWarn { title, message } => show_warn_box(hwnd, title, &message),
+        }
+    }
+
+    /// 处理后台下载更新完成消息，成功后启动更新并优雅退出当前实例。
+    pub(crate) fn handle_update_download_done(host_ref: &RefCell<Self>, outcome: DownloadOutcome) {
+        let next = host_ref
+            .try_borrow_mut()
+            .ok()
+            .map(|mut h| (h.hwnd, h.updater.handle_download_done(outcome)));
+        let Some((hwnd, action)) = next else {
+            return;
+        };
+        match action {
+            DownloadUiAction::ShowWarn { title, message } => show_warn_box(hwnd, title, &message),
+            DownloadUiAction::Apply {
+                path,
+                installer_mode,
+            } => {
+                if let Err(err) = launch_update_and_prepare_exit(&path, installer_mode) {
+                    show_warn_box(
+                        hwnd,
+                        "应用更新失败",
+                        &format!("无法启动更新安装或替换程序。\n\n详情：{err}"),
+                    );
+                    return;
+                }
+                graceful_exit(host_ref);
+            }
+        }
+    }
+
+    fn prompt_and_start_download(
+        host_ref: &RefCell<Self>,
+        hwnd: HWND,
+        manifest: panedesk_core::update::UpdateManifest,
+    ) {
+        if !confirm_update_dialog(hwnd, &manifest) {
+            return;
+        }
+        let err = host_ref
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut h| h.updater.start_download(hwnd, manifest));
+        if let Some(msg) = err {
+            show_warn_box(hwnd, "下载更新失败", &msg);
+        }
+    }
 }
 
 pub(crate) unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (hidden, host_desktop) = host_ref
+    let (hidden, host_desktop, update_label, update_enabled) = host_ref
         .try_borrow()
         .map(|h| {
             let a = h.app.borrow();
-            (a.config.hidden_all, a.config.host_native_desktop)
+            let (label, enabled) = h.updater.menu_item();
+            (a.config.hidden_all, a.config.host_native_desktop, label, enabled)
         })
-        .unwrap_or((false, true));
+        .unwrap_or((false, true, "检查更新".to_string(), true));
 
     let toggle_label = if hidden {
         w!("显示所有盒子")
@@ -358,6 +470,17 @@ pub(crate) unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
         w!("隐藏所有盒子")
     };
     let host_flags = MF_STRING | if host_desktop { MF_CHECKED } else { MF_UNCHECKED };
+    let autostart_flags = MF_STRING
+        | if is_autostart_enabled() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+    let update_flags = MF_STRING | if update_enabled { MF_UNCHECKED } else { MF_GRAYED };
+    let update_label_w: Vec<u16> = update_label
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_ALL, toggle_label);
     let _ = AppendMenuW(
@@ -366,12 +489,24 @@ pub(crate) unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
         CMD_TOGGLE_HOST_DESKTOP,
         w!("托管原生桌面（隐藏桌面原图标）"),
     );
+    let _ = AppendMenuW(
+        menu,
+        autostart_flags,
+        CMD_TOGGLE_AUTOSTART,
+        w!("开机自动启动"),
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_DESKTOP_FENCE, w!("新建桌面分组盒"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER_FENCE, w!("新建文件夹盒子..."));
     let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_SMART_GROUPS, w!("一键智能分类整理"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH_ALL, w!("刷新全部"));
+    let _ = AppendMenuW(
+        menu,
+        update_flags,
+        CMD_UPDATE_ACTION,
+        PCWSTR(update_label_w.as_ptr()),
+    );
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出"));
 
     let mut pt = POINT::default();
@@ -418,24 +553,52 @@ pub(crate) fn execute_command(cmd: usize, host_ref: &RefCell<TrayHost>) {
                 host.refresh_all();
             }
         }
-        CMD_EXIT => {
-            // 先释放 RefMut 再销毁窗口，避免 WM_DESTROY 重入借用冲突；借用失败时直接兜底恢复桌面
-            let hwnd = if let Ok(mut host) = host_ref.try_borrow_mut() {
-                host.shutdown();
-                Some(host.hwnd)
-            } else {
-                let _ = set_native_desktop_icons_visible(true);
-                None
-            };
-            unsafe {
-                if let Some(hwnd) = hwnd {
-                    let _ = DestroyWindow(hwnd);
-                } else {
-                    PostQuitMessage(0);
-                }
+        CMD_TOGGLE_AUTOSTART => {
+            let next = !is_autostart_enabled();
+            let _ = set_autostart_enabled(next);
+        }
+        CMD_UPDATE_ACTION => TrayHost::handle_update_menu_click(host_ref),
+        CMD_EXIT => graceful_exit(host_ref),
+        _ => {}
+    }
+}
+
+fn graceful_exit(host_ref: &RefCell<TrayHost>) {
+    // 先释放 RefMut 再销毁窗口，避免 WM_DESTROY 重入借用冲突；借用失败时直接兜底恢复桌面
+    let hwnd = if let Ok(mut host) = host_ref.try_borrow_mut() {
+        host.shutdown();
+        Some(host.hwnd)
+    } else {
+        let _ = set_native_desktop_icons_visible(true);
+        None
+    };
+    unsafe {
+        if let Some(hwnd) = hwnd {
+            let _ = DestroyWindow(hwnd);
+        } else {
+            PostQuitMessage(0);
+        }
+    }
+}
+
+/// 从可执行文件嵌入资源（ID 1）加载适配系统小图标尺寸的共享托盘图标，失败时回退默认图标。
+fn load_app_tray_icon() -> HICON {
+    unsafe {
+        if let Ok(hmodule) = GetModuleHandleW(None) {
+            let cx = GetSystemMetrics(SM_CXSMICON);
+            let cy = GetSystemMetrics(SM_CYSMICON);
+            if let Ok(handle) = LoadImageW(
+                hmodule,
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            ) {
+                return HICON(handle.0);
             }
         }
-        _ => {}
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
 }
 
@@ -446,7 +609,7 @@ pub(crate) fn add_tray_icon(hwnd: HWND) {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: load_app_tray_icon(),
         ..Default::default()
     };
     let tip = "PaneDesk 桌面整理";
