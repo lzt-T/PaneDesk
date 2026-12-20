@@ -8,7 +8,8 @@ use windows::Win32::System::Console::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetParent, IsWindowVisible, PostMessageW,
     RegisterWindowMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
-    HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_CLOSE,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_CLOSE,
 };
 
 /// 记录宿主窗口句柄，供控制台退出信号回调异步通知主线程优雅清理。
@@ -158,8 +159,18 @@ pub fn send_to_desktop_bottom(hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
+    }
+}
+
+/// 将窗口临时提升到所有普通应用窗口之上，不抢焦点且不压住系统置顶层（任务栏/菜单/浮层）。
+pub fn bring_to_front_without_activate(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        // 先置顶再立即解除置顶，可绕过 Win10/11 前台锁使窗口越过其它进程的前台窗口
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
     }
 }
 

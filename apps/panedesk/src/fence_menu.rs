@@ -1,3 +1,4 @@
+use crate::fence_hover::lower_if_cursor_left;
 use crate::fence_window::{toggle_collapse, FenceKindExt, FenceWindow};
 use std::cell::RefCell;
 use windows::core::w;
@@ -33,6 +34,9 @@ pub(crate) unsafe fn show_fence_menu(
     let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("刷新"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_REMOVE_FENCE, w!("移除此盒子"));
 
+    if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+        fence.menu_open = true;
+    }
     let cmd = TrackPopupMenuEx(
         menu,
         (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -42,6 +46,9 @@ pub(crate) unsafe fn show_fence_menu(
         None,
     );
     let _ = DestroyMenu(menu);
+    if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+        fence.menu_open = false;
+    }
 
     match cmd.0 as usize {
         MENU_TOGGLE_COLLAPSE => toggle_collapse(rc_ref),
@@ -94,4 +101,5 @@ pub(crate) unsafe fn show_fence_menu(
         }
         _ => {}
     }
+    lower_if_cursor_left(hwnd, rc_ref);
 }

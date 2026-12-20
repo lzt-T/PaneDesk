@@ -1,5 +1,6 @@
 use crate::app_state::AppState;
 use crate::drag_session::{DragSession, DragStartPayload};
+use crate::fence_hover::reset_hover_state;
 use crate::fence_window::{apply_layout, create_fence_window, FenceKindExt, FenceWindow};
 use crate::rename_dialog::prompt_rename;
 use crate::tray_wnd::tray_wnd_proc;
@@ -340,7 +341,11 @@ impl TrayHost {
 
     pub(crate) fn handle_taskbar_created(&self) {
         for fence in &self.fences {
-            let _ = attach_to_desktop(fence.borrow().hwnd);
+            let hwnd = fence.borrow().hwnd;
+            unsafe {
+                reset_hover_state(hwnd, fence);
+            }
+            let _ = attach_to_desktop(hwnd);
         }
         self.desktop_guard.reapply();
     }

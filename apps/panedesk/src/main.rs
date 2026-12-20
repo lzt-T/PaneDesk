@@ -5,6 +5,7 @@ mod drag_overlay;
 mod drag_overlay_draw;
 mod drag_session;
 mod fence_events;
+mod fence_hover;
 mod fence_input;
 mod fence_menu;
 mod fence_window;

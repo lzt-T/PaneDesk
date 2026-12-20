@@ -1,5 +1,6 @@
 use crate::app_state::AppState;
 use crate::drag_session::DragStartPayload;
+use crate::fence_hover::{lower_if_cursor_left, raise_on_hover};
 use crate::fence_menu::show_fence_menu;
 use crate::fence_window::{
     client_rect_f, request_repaint, toggle_collapse, DragState, FenceKindExt, FenceWindow,
@@ -236,6 +237,7 @@ pub(crate) unsafe fn handle_mouse_move(
             request_repaint(hwnd);
         }
     }
+    raise_on_hover(hwnd, rc_ref);
 }
 
 /// 拖拽激活期间接管 `WM_SETCURSOR`，防止系统覆盖导致光标闪烁。
@@ -271,6 +273,7 @@ pub(crate) unsafe fn cancel_active_drag(hwnd: HWND, rc_ref: &RefCell<FenceWindow
     if let Some(h) = host {
         AppState::send_drag_cancel_to(h);
     }
+    lower_if_cursor_left(hwnd, rc_ref);
     true
 }
 
@@ -343,6 +346,7 @@ pub(crate) unsafe fn handle_left_up(hwnd: HWND, lparam: LPARAM, rc_ref: &RefCell
         let _ = ClientToScreen(hwnd, &mut pt);
         AppState::post_drag_end_to(host, pt.x, pt.y);
     }
+    lower_if_cursor_left(hwnd, rc_ref);
 }
 
 pub(crate) unsafe fn handle_right_up(hwnd: HWND, lparam: LPARAM, rc_ref: &RefCell<FenceWindow>) {
@@ -371,9 +375,16 @@ pub(crate) unsafe fn handle_right_up(hwnd: HWND, lparam: LPARAM, rc_ref: &RefCel
             .try_borrow()
             .map(|f| f.kind.is_desktop_group())
             .unwrap_or(false);
+        if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+            fence.menu_open = true;
+        }
         if let Ok(fence) = rc_ref.try_borrow() {
             show_native_context_menu(hwnd, &path, screen.x, screen.y, &fence.active_menu);
         }
+        if let Ok(mut fence) = rc_ref.try_borrow_mut() {
+            fence.menu_open = false;
+        }
+        lower_if_cursor_left(hwnd, rc_ref);
         if is_group {
             if let Ok(fence) = rc_ref.try_borrow() {
                 fence.app.borrow().post_refresh_all();

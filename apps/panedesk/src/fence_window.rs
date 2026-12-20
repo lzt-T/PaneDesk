@@ -26,14 +26,16 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, KillTimer, LoadCursorW,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
-    GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNA, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 pub const FENCE_CLASS_NAME: PCWSTR = w!("PaneDeskPanelClass");
 /// 折叠/展开过渡动画使用的窗口定时器 ID。
 pub(crate) const TIMER_COLLAPSE_ANIM: usize = 1;
+/// 悬停离开检测兜底定时器 ID。
+pub(crate) const TIMER_HOVER_LEAVE_CHECK: usize = 2;
 /// 定时器采样间隔（10ms 避开 Windows 15.6ms 默认时钟粒度下 16ms 退化为 32Hz）。
 const COLLAPSE_TIMER_INTERVAL_MS: u32 = 10;
 
@@ -92,6 +94,14 @@ pub struct FenceWindow {
     pub header_hovered: bool,
     pub hovered_button: Option<TitleButtonKind>,
     pub tracking_leave: bool,
+    /// 是否已注册非客户区离开追踪（`TME_LEAVE | TME_NONCLIENT`）。
+    pub tracking_nc_leave: bool,
+    /// 当前是否处于鼠标悬停临时置顶状态。
+    pub hover_raised: bool,
+    /// 当前是否正在拖拽标题栏或调整窗口大小。
+    pub in_size_move: bool,
+    /// 当前是否正展示盒子右键菜单或原生文件右键菜单。
+    pub menu_open: bool,
     pub renderer: FenceRenderer,
     pub icon_loader: IconLoader,
     pub active_menu: RefCell<Option<ActiveContextMenu>>,
@@ -196,6 +206,10 @@ pub fn create_fence_window(
         header_hovered: false,
         hovered_button: None,
         tracking_leave: false,
+        tracking_nc_leave: false,
+        hover_raised: false,
+        in_size_move: false,
+        menu_open: false,
         renderer: FenceRenderer::new(),
         icon_loader,
         active_menu: RefCell::new(None),
@@ -460,6 +474,9 @@ pub fn apply_layout(rc_ref: &RefCell<FenceWindow>, rect: FenceRect, collapsed: b
         fence.expanded_height = rect.height.max(min_fence_size(dpi).1);
         fence.collapsed = collapsed;
         fence.content_alpha = if collapsed { 0.0 } else { 1.0 };
+        fence.hover_raised = false;
+        fence.tracking_leave = false;
+        fence.tracking_nc_leave = false;
         let h = if collapsed {
             collapsed_height(dpi)
         } else {
@@ -469,6 +486,7 @@ pub fn apply_layout(rc_ref: &RefCell<FenceWindow>, rect: FenceRect, collapsed: b
     };
 
     unsafe {
+        let _ = KillTimer(hwnd, TIMER_HOVER_LEAVE_CHECK);
         let _ = SetWindowPos(
             hwnd,
             HWND_BOTTOM,
@@ -476,7 +494,7 @@ pub fn apply_layout(rc_ref: &RefCell<FenceWindow>, rect: FenceRect, collapsed: b
             rect.y,
             rect.width,
             target_h,
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
     request_repaint(hwnd);
