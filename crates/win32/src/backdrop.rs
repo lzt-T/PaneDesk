@@ -1,12 +1,13 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::core::{s, w};
+use std::sync::OnceLock;
+use windows::core::{s, w, PCSTR};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Controls::MARGINS;
 
 /// 未公开的窗口合成属性结构，用于开启 Win11 失焦仍保持通透的持久亚克力效果。
@@ -37,6 +38,82 @@ const ACCENT_FLAG_DRAW_ALL_BORDERS: u32 = 2;
 const ACRYLIC_TINT_ABGR: u32 = 0x8C20_1A18;
 /// 拖动/缩放期间使用的轻量半透明底色，防止亚克力重绘掉帧。
 const DRAG_TINT_ABGR: u32 = 0xA620_1A18;
+
+/// `uxtheme.dll` 未公开导出序号：允许指定窗口使用暗色主题。
+const UXTHEME_ORDINAL_ALLOW_DARK_MODE_FOR_WINDOW: usize = 133;
+/// `uxtheme.dll` 未公开导出序号：设置进程级首选明暗模式。
+const UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE: usize = 135;
+/// `uxtheme.dll` 未公开导出序号：刷新系统弹出菜单主题缓存。
+const UXTHEME_ORDINAL_FLUSH_MENU_THEMES: usize = 136;
+/// `AllowDark`：跟随系统浅色/深色主题，且与 Win10 1809 的 `AllowDarkModeForApp(TRUE)` 兼容。
+const PREFERRED_APP_MODE_ALLOW_DARK: i32 = 1;
+
+type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
+type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+type FlushMenuThemesFn = unsafe extern "system" fn();
+
+/// 缓存的 `uxtheme.dll` 暗色主题函数表，避免重复解析导出序号。
+struct UxThemeDarkApis {
+    allow_dark_mode_for_window: Option<AllowDarkModeForWindowFn>,
+    set_preferred_app_mode: Option<SetPreferredAppModeFn>,
+    flush_menu_themes: Option<FlushMenuThemesFn>,
+}
+
+fn load_uxtheme_dark_apis() -> &'static UxThemeDarkApis {
+    static APIS: OnceLock<UxThemeDarkApis> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        // 不释放模块句柄，防止 uxtheme.dll 被卸载导致函数指针悬空
+        let Ok(module) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return UxThemeDarkApis {
+                allow_dark_mode_for_window: None,
+                set_preferred_app_mode: None,
+                flush_menu_themes: None,
+            };
+        };
+        let resolve = |ordinal: usize| GetProcAddress(module, PCSTR(ordinal as *const u8));
+        UxThemeDarkApis {
+            allow_dark_mode_for_window: resolve(UXTHEME_ORDINAL_ALLOW_DARK_MODE_FOR_WINDOW)
+                .map(|p| std::mem::transmute::<_, AllowDarkModeForWindowFn>(p)),
+            set_preferred_app_mode: resolve(UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE)
+                .map(|p| std::mem::transmute::<_, SetPreferredAppModeFn>(p)),
+            flush_menu_themes: resolve(UXTHEME_ORDINAL_FLUSH_MENU_THEMES)
+                .map(|p| std::mem::transmute::<_, FlushMenuThemesFn>(p)),
+        }
+    })
+}
+
+/// 启用进程级系统菜单主题（自动跟随 Windows 浅色/深色模式），返回核心接口是否可用。
+pub fn enable_system_menu_theme() -> bool {
+    let apis = load_uxtheme_dark_apis();
+    let Some(set_mode) = apis.set_preferred_app_mode else {
+        return false;
+    };
+    unsafe {
+        let _ = set_mode(PREFERRED_APP_MODE_ALLOW_DARK);
+        if let Some(flush) = apis.flush_menu_themes {
+            flush();
+        }
+    }
+    true
+}
+
+/// 在系统切换明暗主题时刷新弹出菜单主题缓存。
+pub fn refresh_system_menu_theme() {
+    if let Some(flush) = load_uxtheme_dark_apis().flush_menu_themes {
+        unsafe {
+            flush();
+        }
+    }
+}
+
+/// 允许指定窗口及其关联的系统右键菜单启用暗色模式。
+pub fn allow_dark_mode_for_window(hwnd: HWND) {
+    if let Some(allow) = load_uxtheme_dark_apis().allow_dark_mode_for_window {
+        unsafe {
+            let _ = allow(hwnd, BOOL(1));
+        }
+    }
+}
 
 fn load_composition_fn() -> Option<SetWindowCompositionAttributeFn> {
     unsafe {

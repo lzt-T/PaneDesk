@@ -6,7 +6,7 @@ use panedesk_core::layout::{
     collapsed_height, compute_grid_metrics, max_scroll_offset, min_fence_size,
 };
 use panedesk_core::model::{DesktopEntry, FenceConfig, FenceKind, FenceRect};
-use panedesk_win32::backdrop::apply_win11_glass;
+use panedesk_win32::backdrop::{allow_dark_mode_for_window, apply_win11_glass};
 use panedesk_win32::desktop_layer::attach_to_desktop;
 use panedesk_win32::display::window_dpi;
 use panedesk_win32::icon_loader::IconLoader;
@@ -185,6 +185,7 @@ pub fn create_fence_window(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw);
     }
 
+    allow_dark_mode_for_window(hwnd);
     apply_win11_glass(hwnd, false, config.opacity);
     let _ = attach_to_desktop(hwnd);
 

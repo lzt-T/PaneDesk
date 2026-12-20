@@ -11,13 +11,14 @@ use panedesk_core::layout::{
     snap_rect_to_grid_and_edges,
 };
 use panedesk_core::model::FenceRect;
-use panedesk_win32::backdrop::apply_win11_glass;
+use panedesk_win32::backdrop::{apply_win11_glass, refresh_system_menu_theme};
 use panedesk_win32::display::{enumerate_monitors, window_dpi};
 use panedesk_win32::icon_loader::WM_APP_ICONS_READY;
 use panedesk_win32::shell_ops::open_path;
 use panedesk_win32::watcher::WM_APP_REFRESH_DIR;
 use std::cell::RefCell;
 use std::rc::Rc;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -30,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_WINDOWPOSCHANGING,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGING,
 };
 
 /// 桌面盒子窗口消息过程：统一使用 `try_borrow` 防止任何同步窗口消息重入导致 panic。
@@ -274,6 +275,15 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
                 request_repaint(hwnd);
             }
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if lparam.0 != 0 {
+                let section = PCWSTR(lparam.0 as *const u16);
+                if section.to_string().ok().as_deref() == Some("ImmersiveColorSet") {
+                    refresh_system_menu_theme();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

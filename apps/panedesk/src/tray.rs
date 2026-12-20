@@ -4,6 +4,7 @@ use crate::fence_window::{apply_layout, create_fence_window, FenceKindExt, Fence
 use crate::rename_dialog::prompt_rename;
 use crate::tray_wnd::tray_wnd_proc;
 use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect};
+use panedesk_win32::backdrop::allow_dark_mode_for_window;
 use panedesk_win32::desktop_layer::{
     attach_to_desktop, taskbar_created_message, NativeDesktopGuard,
 };
@@ -90,6 +91,7 @@ pub fn create_tray_host(
         .ok()?
     };
 
+    allow_dark_mode_for_window(hwnd);
     app.borrow_mut().set_host_hwnd(hwnd);
 
     let host = Rc::new(RefCell::new(TrayHost {

@@ -17,7 +17,7 @@ mod tray_wnd;
 use app_state::AppState;
 use panedesk_core::grouping::partition_desktop_entries;
 use panedesk_core::storage::create_default_config;
-use panedesk_win32::backdrop::has_composition_attribute_api;
+use panedesk_win32::backdrop::{enable_system_menu_theme, has_composition_attribute_api};
 use panedesk_win32::desktop_layer::{
     find_desktop_listview, find_desktop_owner, is_native_desktop_icons_visible,
     set_native_desktop_icons_visible,
@@ -63,6 +63,7 @@ fn main() {
 
     let _ = enable_per_monitor_dpi();
     let _com = init_com_sta();
+    let _ = enable_system_menu_theme();
 
     // 单实例互斥锁，防止重复启动多个托盘实例
     let _mutex = unsafe {
@@ -101,7 +102,9 @@ fn main() {
 fn run_self_check() -> i32 {
     let dpi_ok = enable_per_monitor_dpi();
     let _com = init_com_sta();
+    let menu_theme_ok = enable_system_menu_theme();
     println!("[self-check] PerMonitorV2 DPI: {dpi_ok}");
+    println!("[self-check] System menu dark theme API: {menu_theme_ok}");
 
     let monitors = enumerate_monitors();
     let work_area = primary_work_area();
