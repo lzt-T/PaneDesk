@@ -381,8 +381,16 @@ pub(crate) unsafe fn handle_right_up(hwnd: HWND, lparam: LPARAM, rc_ref: &RefCel
         if let Ok(fence) = rc_ref.try_borrow() {
             show_native_context_menu(hwnd, &path, screen.x, screen.y, &fence.active_menu);
         }
-        if let Ok(mut fence) = rc_ref.try_borrow_mut() {
-            fence.menu_open = false;
+        let cleared = rc_ref
+            .try_borrow_mut()
+            .ok()
+            .map(|mut fence| {
+                fence.menu_open = false;
+                fence.selected_index.take().is_some()
+            })
+            .unwrap_or(false);
+        if cleared {
+            request_repaint(hwnd);
         }
         lower_if_cursor_left(hwnd, rc_ref);
         if is_group {

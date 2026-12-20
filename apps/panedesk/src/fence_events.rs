@@ -33,8 +33,8 @@ use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, GetWindowRect, KillTimer, SetWindowLongPtrW, SetWindowPos,
     GWLP_USERDATA, HTCAPTION, HWND_BOTTOM, MINMAXINFO, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, WINDOWPOS, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    SWP_NOZORDER, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
     WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
     WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE,
     WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
@@ -256,17 +256,25 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
                 handle_left_down(hwnd, lparam, rc_ref);
                 return LRESULT(0);
             }
-            let path = rc_ref.try_borrow().ok().and_then(|fence| {
+            let path = rc_ref.try_borrow_mut().ok().and_then(|mut fence| {
                 if fence.collapsed {
                     None
                 } else {
                     let (cw, ch) = client_rect_f(hwnd);
                     let metrics = compute_grid_metrics(cw, ch, window_dpi(hwnd), fence.icon_size());
-                    hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y)
-                        .and_then(|idx| fence.entries.get(idx).map(|e| e.full_path.clone()))
+                    let hit = hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y);
+                    let target =
+                        hit.and_then(|idx| fence.entries.get(idx).map(|e| e.full_path.clone()));
+                    // 双击打开条目后立即清除选中与拖拽态，避免焦点切走后残留高亮框
+                    if target.is_some() {
+                        fence.selected_index = None;
+                        fence.drag_state = None;
+                    }
+                    target
                 }
             });
             if let Some(target) = path {
+                request_repaint(hwnd);
                 open_path(&target);
             }
             LRESULT(0)
@@ -344,6 +352,20 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
                 let section = PCWSTR(lparam.0 as *const u16);
                 if section.to_string().ok().as_deref() == Some("ImmersiveColorSet") {
                     refresh_system_menu_theme();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ACTIVATE => {
+            // 窗口失焦且未打开右键菜单时清除图标选中态，避免多个盒子残留蓝框
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let cleared = rc_ref
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut fence| !fence.menu_open && fence.selected_index.take().is_some())
+                    .unwrap_or(false);
+                if cleared {
+                    request_repaint(hwnd);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

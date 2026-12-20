@@ -165,7 +165,7 @@ pub(crate) unsafe fn lower_if_cursor_left(hwnd: HWND, rc_ref: &RefCell<FenceWind
     request_repaint(hwnd);
 }
 
-/// 重置悬停置顶与追踪状态并停止兜底定时器（用于窗口隐藏或重挂桌面）。
+/// 重置悬停置顶、选中态与追踪状态并停止兜底定时器（用于窗口隐藏或重挂桌面）。
 pub(crate) unsafe fn reset_hover_state(hwnd: HWND, rc_ref: &RefCell<FenceWindow>) {
     if let Ok(mut fence) = rc_ref.try_borrow_mut() {
         fence.hover_raised = false;
@@ -173,6 +173,7 @@ pub(crate) unsafe fn reset_hover_state(hwnd: HWND, rc_ref: &RefCell<FenceWindow>
         fence.tracking_nc_leave = false;
         fence.header_hovered = false;
         fence.hovered_index = None;
+        fence.selected_index = None;
         fence.hovered_button = None;
     }
     let _ = KillTimer(hwnd, TIMER_HOVER_LEAVE_CHECK);
