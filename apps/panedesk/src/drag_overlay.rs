@@ -1,7 +1,7 @@
 use crate::drag_overlay_draw::{draw_ghost_icon, overlay_canvas_size, BASE_OVERLAY_PAD};
 use crate::renderer::GraphicsContext;
-use panedesk_core::layout::{dpi_scale, BASE_CELL_HEIGHT, BASE_CELL_WIDTH};
-use panedesk_core::model::FenceRect;
+use panedesk_core::layout::{dpi_scale, icon_cell_preset};
+use panedesk_core::model::{FenceRect, IconSize};
 use panedesk_win32::display::monitor_rect_and_dpi_at;
 use panedesk_win32::shell_items::IconImage;
 use std::mem::size_of;
@@ -31,10 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const DRAG_OVERLAY_CLASS: PCWSTR = w!("PaneDeskDragOverlayClass");
 
-/// 拖拽浮层显示的内容快照（图标、名称与相对单元格抓取比例）。
+/// 拖拽浮层显示的内容快照（图标、名称、图标档位与相对单元格抓取比例）。
 pub struct DragOverlayContent {
     pub display_name: String,
     pub icon: Option<IconImage>,
+    pub icon_size: IconSize,
     pub grab_rx: f32,
     pub grab_ry: f32,
 }
@@ -129,11 +130,11 @@ impl DragOverlay {
             }
         }
 
-        let (grab_rx, grab_ry) = self
+        let (grab_rx, grab_ry, icon_size) = self
             .content
             .as_ref()
-            .map(|c| (c.grab_rx, c.grab_ry))
-            .unwrap_or((0.5, 0.4));
+            .map(|c| (c.grab_rx, c.grab_ry, c.icon_size))
+            .unwrap_or((0.5, 0.4, IconSize::default()));
         let (win_x, win_y) = compute_overlay_origin(
             screen_x,
             screen_y,
@@ -142,6 +143,7 @@ impl DragOverlay {
             grab_rx,
             grab_ry,
             dpi,
+            icon_size,
             work_area,
         );
         unsafe {
@@ -219,7 +221,7 @@ impl DragOverlay {
     ) -> Option<(i32, i32)> {
         let content = self.content.as_ref()?;
         let scale = dpi_scale(dpi);
-        let (width, height) = overlay_canvas_size(scale);
+        let (width, height) = overlay_canvas_size(scale, content.icon_size);
 
         unsafe {
             let bmi = BITMAPINFO {
@@ -328,12 +330,14 @@ fn compute_overlay_origin(
     grab_rx: f32,
     grab_ry: f32,
     dpi: u32,
+    icon_size: IconSize,
     work_area: FenceRect,
 ) -> (i32, i32) {
+    let preset = icon_cell_preset(icon_size);
     let scale = dpi_scale(dpi);
     let pad = (BASE_OVERLAY_PAD * scale).round() as i32;
-    let cell_w = BASE_CELL_WIDTH * scale;
-    let cell_h = BASE_CELL_HEIGHT * scale;
+    let cell_w = preset.cell_width * scale;
+    let cell_h = preset.cell_height * scale;
     let x = screen_x - (grab_rx * cell_w).round() as i32 - pad;
     let y = screen_y - (grab_ry * cell_h).round() as i32 - pad;
     let max_x = (work_area.right() - overlay_w).max(work_area.x);

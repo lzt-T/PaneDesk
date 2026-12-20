@@ -6,7 +6,7 @@ use panedesk_core::animation::CollapseAnimation;
 use panedesk_core::layout::{
     collapsed_height, compute_grid_metrics, max_scroll_offset, min_fence_size,
 };
-use panedesk_core::model::{DesktopEntry, FenceConfig, FenceKind, FenceRect};
+use panedesk_core::model::{DesktopEntry, FenceConfig, FenceKind, FenceRect, IconSize};
 use panedesk_win32::backdrop::{
     allow_dark_mode_for_window, apply_win11_glass, set_glass_interactive,
 };
@@ -526,10 +526,12 @@ impl FenceWindow {
         let (cw, ch) = client_rect_f(self.hwnd);
         let dragging_index = self.drag_state.filter(|d| d.active).map(|d| d.index);
         let missing = {
+            let app = self.app.borrow();
             let state = RenderState {
                 title: &self.title,
                 entries: &self.entries,
                 dpi,
+                icon_size: app.icon_size(),
                 collapsed: self.collapsed,
                 content_alpha: self.content_alpha,
                 expanded_height: self.expanded_height as f32,
@@ -541,7 +543,6 @@ impl FenceWindow {
                 header_hovered: self.header_hovered,
                 hovered_button: self.hovered_button,
             };
-            let app = self.app.borrow();
             let _ = self.renderer.render(&app.gfx, self.hwnd, &state);
             self.renderer.collect_missing_visible_icons(cw, ch, &state)
         };
@@ -570,9 +571,22 @@ impl FenceWindow {
         }
     }
 
+    /// 读取当前全局图标尺寸档位。
+    pub(crate) fn icon_size(&self) -> IconSize {
+        self.app.borrow().icon_size()
+    }
+
+    /// 全局图标尺寸档位切换后清空旧尺寸缓存，重新计算滚动范围并重绘。
+    pub fn on_icon_size_changed(&mut self) {
+        self.renderer.clear_icons();
+        self.icon_loader.reset();
+        self.clamp_scroll();
+        request_repaint(self.hwnd);
+    }
+
     pub(crate) fn clamp_scroll(&mut self) {
         let (cw, ch) = client_rect_f(self.hwnd);
-        let metrics = compute_grid_metrics(cw, ch, window_dpi(self.hwnd));
+        let metrics = compute_grid_metrics(cw, ch, window_dpi(self.hwnd), self.icon_size());
         let max_scroll = max_scroll_offset(&metrics, self.entries.len());
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
     }

@@ -1,16 +1,10 @@
-use crate::model::{DesktopEntry, DisplayMonitorInfo, FenceRect};
+use crate::model::{DesktopEntry, DisplayMonitorInfo, FenceRect, IconSize};
 use std::cmp::Ordering;
 
 /// 基准（96 DPI）标题栏高度。
 pub const BASE_TITLE_HEIGHT: f32 = 38.0;
 /// 基准（96 DPI）内容区内边距。
 pub const BASE_CONTENT_PADDING: f32 = 12.0;
-/// 基准（96 DPI）单个图标单元格宽度。
-pub const BASE_CELL_WIDTH: f32 = 86.0;
-/// 基准（96 DPI）单个图标单元格高度。
-pub const BASE_CELL_HEIGHT: f32 = 92.0;
-/// 基准（96 DPI）图标渲染尺寸。
-pub const BASE_ICON_SIZE: f32 = 48.0;
 /// 拖拽网格吸附步长（像素）。
 pub const SNAP_GRID_SIZE: i32 = 16;
 /// 工作区边缘磁吸阈值（像素）。
@@ -86,14 +80,49 @@ pub fn min_fence_size(dpi: u32) -> (i32, i32) {
     )
 }
 
-/// 根据客户区宽高和 DPI 计算图标网格度量信息。
-pub fn compute_grid_metrics(client_width: f32, client_height: f32, dpi: u32) -> GridMetrics {
+/// 指定图标档位在 96 DPI 下的基准单元格宽高与图标渲染尺寸。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IconCellPreset {
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub icon_size: f32,
+}
+
+/// 返回指定图标尺寸档位对应的 96 DPI 基准网格参数。
+pub fn icon_cell_preset(size: IconSize) -> IconCellPreset {
+    match size {
+        IconSize::Small => IconCellPreset {
+            cell_width: 74.0,
+            cell_height: 82.0,
+            icon_size: 32.0,
+        },
+        IconSize::Medium => IconCellPreset {
+            cell_width: 78.0,
+            cell_height: 88.0,
+            icon_size: 36.0,
+        },
+        IconSize::Large => IconCellPreset {
+            cell_width: 88.0,
+            cell_height: 98.0,
+            icon_size: 48.0,
+        },
+    }
+}
+
+/// 根据客户区宽高、DPI 与图标档位计算图标网格度量信息。
+pub fn compute_grid_metrics(
+    client_width: f32,
+    client_height: f32,
+    dpi: u32,
+    icon_size: IconSize,
+) -> GridMetrics {
     let scale = dpi_scale(dpi);
+    let preset = icon_cell_preset(icon_size);
     let title_height = BASE_TITLE_HEIGHT * scale;
     let padding = BASE_CONTENT_PADDING * scale;
-    let cell_width = BASE_CELL_WIDTH * scale;
-    let cell_height = BASE_CELL_HEIGHT * scale;
-    let icon_size = BASE_ICON_SIZE * scale;
+    let cell_width = preset.cell_width * scale;
+    let cell_height = preset.cell_height * scale;
+    let icon_size = preset.icon_size * scale;
     // 为右侧滚动条预留细微空间，避免文字贴边
     let inner_width = (client_width - padding * 2.0 - 4.0 * scale).max(cell_width);
     let columns = (inner_width / cell_width).floor().max(1.0) as usize;
@@ -293,7 +322,7 @@ mod tests {
 
     #[test]
     fn grid_metrics_and_hit_test() {
-        let metrics = compute_grid_metrics(380.0, 480.0, 96);
+        let metrics = compute_grid_metrics(380.0, 480.0, 96, IconSize::Medium);
         assert_eq!(metrics.columns, 4);
 
         let first = item_rect_at(&metrics, 0, 0.0);
@@ -348,7 +377,7 @@ mod tests {
 
     #[test]
     fn grid_slot_hit_test_for_reflow() {
-        let metrics = compute_grid_metrics(380.0, 480.0, 96);
+        let metrics = compute_grid_metrics(380.0, 480.0, 96, IconSize::Medium);
         assert_eq!(metrics.columns, 4);
 
         // 空槽或标题栏返回 None
@@ -421,5 +450,25 @@ mod tests {
         // 零尺寸回退原矩形
         assert_eq!(aspect_fit_rect(bounds, 0.0, 100.0), bounds);
         assert_eq!(aspect_fit_rect(bounds, 100.0, -1.0), bounds);
+    }
+
+    #[test]
+    fn icon_size_presets_monotonic_and_fit_two_lines() {
+        let small = icon_cell_preset(IconSize::Small);
+        let medium = icon_cell_preset(IconSize::Medium);
+        let large = icon_cell_preset(IconSize::Large);
+
+        assert!(small.icon_size < medium.icon_size && medium.icon_size < large.icon_size);
+        assert!(small.cell_width < medium.cell_width && medium.cell_width < large.cell_width);
+        assert!(small.cell_height < medium.cell_height && medium.cell_height < large.cell_height);
+
+        // 扣除纵向边距（顶部 8 + 图文间距 4 + 底部 3 = 15）后，每档至少为两行标签留足 34px
+        for preset in [small, medium, large] {
+            let label_height = preset.cell_height - preset.icon_size - 15.0;
+            assert!(
+                label_height >= 34.0,
+                "label_height too small: {label_height} for preset {preset:?}"
+            );
+        }
     }
 }

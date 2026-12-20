@@ -9,7 +9,7 @@ use panedesk_core::grouping::{
     insert_entry_into_order, partition_desktop_entries, remove_entry_from_order,
     reorder_fence_entries,
 };
-use panedesk_core::model::{DesktopEntry, DisplayMonitorInfo, FenceConfig, FenceRect};
+use panedesk_core::model::{DesktopEntry, DisplayMonitorInfo, FenceConfig, FenceRect, IconSize};
 use panedesk_core::storage::{
     apply_snapshot, build_display_signature, create_default_config, default_config_path,
     load_config, record_snapshot, reset_smart_desktop_layout, save_config_atomic,
@@ -307,6 +307,21 @@ impl AppState {
     pub fn set_host_native_desktop(&mut self, enabled: bool) {
         self.config.host_native_desktop = enabled;
         self.save();
+    }
+
+    /// 返回当前全局图标尺寸档位。
+    pub fn icon_size(&self) -> IconSize {
+        self.config.icon_size
+    }
+
+    /// 更新全局图标尺寸档位并持久化；若档位未变化返回 `false`。
+    pub fn set_icon_size(&mut self, size: IconSize) -> bool {
+        if self.config.icon_size == size {
+            return false;
+        }
+        self.config.icon_size = size;
+        self.save();
+        true
     }
 
     /// 新增盒子配置并刷新分组桶。

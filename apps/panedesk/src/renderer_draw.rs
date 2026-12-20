@@ -1,7 +1,7 @@
 use panedesk_core::layout::{
     aspect_fit_rect, dpi_scale, item_rect_at, max_scroll_offset, GridMetrics, RectF,
 };
-use panedesk_core::model::DesktopEntry;
+use panedesk_core::model::{DesktopEntry, IconSize};
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -45,6 +45,7 @@ pub struct RenderState<'a> {
     pub title: &'a str,
     pub entries: &'a [DesktopEntry],
     pub dpi: u32,
+    pub icon_size: IconSize,
     pub collapsed: bool,
     pub content_alpha: f32,
     pub expanded_height: f32,

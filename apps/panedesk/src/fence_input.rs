@@ -223,7 +223,7 @@ pub(crate) unsafe fn handle_mouse_move(
         let new_hover = if fence.collapsed || fence.collapse_anim.is_some() {
             None
         } else {
-            let metrics = compute_grid_metrics(cw, ch, dpi);
+            let metrics = compute_grid_metrics(cw, ch, dpi, fence.icon_size());
             hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y)
         };
 
@@ -303,7 +303,7 @@ pub(crate) unsafe fn handle_left_down(
 
     if let Ok(mut fence) = rc_ref.try_borrow_mut() {
         if !fence.collapsed && fence.collapse_anim.is_none() {
-            let metrics = compute_grid_metrics(cw, ch, dpi);
+            let metrics = compute_grid_metrics(cw, ch, dpi, fence.icon_size());
             let hit = hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y);
             fence.selected_index = hit;
             fence.drag_state = hit.map(|index| {
@@ -362,7 +362,7 @@ pub(crate) unsafe fn handle_right_up(hwnd: HWND, lparam: LPARAM, rc_ref: &RefCel
             None
         } else {
             let (cw, ch) = client_rect_f(hwnd);
-            let metrics = compute_grid_metrics(cw, ch, window_dpi(hwnd));
+            let metrics = compute_grid_metrics(cw, ch, window_dpi(hwnd), fence.icon_size());
             let hit = hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y);
             fence.selected_index = hit;
             request_repaint(hwnd);

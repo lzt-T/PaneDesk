@@ -9,7 +9,7 @@ use crate::updater::{
     CheckOutcome, CheckUiAction, DownloadOutcome, DownloadUiAction, UpdateManager,
     TIMER_UPDATE_DAILY, TIMER_UPDATE_INIT, UPDATE_INIT_DELAY_MS,
 };
-use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect};
+use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect, IconSize};
 use panedesk_win32::autostart::{is_autostart_enabled, set_autostart_enabled};
 use panedesk_win32::backdrop::allow_dark_mode_for_window;
 use panedesk_win32::desktop_layer::{
@@ -56,6 +56,9 @@ pub const CMD_REFRESH_ALL: usize = 1006;
 pub const CMD_EXIT: usize = 1007;
 pub const CMD_TOGGLE_AUTOSTART: usize = 1008;
 pub const CMD_UPDATE_ACTION: usize = 1009;
+pub const CMD_ICON_SIZE_SMALL: usize = 1010;
+pub const CMD_ICON_SIZE_MEDIUM: usize = 1011;
+pub const CMD_ICON_SIZE_LARGE: usize = 1012;
 
 const TRAY_CLASS_NAME: PCWSTR = w!("PaneDeskTrayHostClass");
 
@@ -172,6 +175,18 @@ impl TrayHost {
         self.desktop_guard.set_hidden(next);
     }
 
+    /// 切换全局图标尺寸档位，并通知全部盒子清空旧尺寸缓存后重绘。
+    pub fn set_icon_size(&self, size: IconSize) {
+        if !self.app.borrow_mut().set_icon_size(size) {
+            return;
+        }
+        for fence in &self.fences {
+            if let Ok(mut win) = fence.try_borrow_mut() {
+                win.on_icon_size_changed();
+            }
+        }
+    }
+
     /// 重新枚举桌面合并条目并刷新全部盒子。
     pub fn refresh_all(&self) {
         self.app.borrow_mut().reload_desktop_cache();
@@ -274,15 +289,18 @@ impl TrayHost {
 
     /// 启动一次图标拖拽预览会话。
     pub fn handle_drag_start(&mut self, payload: DragStartPayload) -> isize {
-        let gfx = self.app.borrow();
-        self.drag_session.start(&gfx.gfx, &self.fences, payload)
+        let app = self.app.borrow();
+        let icon_size = app.icon_size();
+        self.drag_session
+            .start(&app.gfx, &self.fences, icon_size, payload)
     }
 
     /// 跟随鼠标更新拖拽预览浮层与目标高亮反馈。
     pub fn handle_drag_move(&mut self, screen_x: i32, screen_y: i32) -> isize {
-        let gfx = self.app.borrow();
+        let app = self.app.borrow();
+        let icon_size = app.icon_size();
         self.drag_session
-            .update_move(&gfx.gfx, &self.fences, screen_x, screen_y)
+            .update_move(&app.gfx, &self.fences, icon_size, screen_x, screen_y)
     }
 
     /// 结束拖拽并按最终落点执行同盒排序或跨盒移动。
@@ -460,14 +478,20 @@ pub(crate) unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (hidden, host_desktop, update_label, update_enabled) = host_ref
+    let (hidden, host_desktop, icon_size, update_label, update_enabled) = host_ref
         .try_borrow()
         .map(|h| {
             let a = h.app.borrow();
             let (label, enabled) = h.updater.menu_item();
-            (a.config.hidden_all, a.config.host_native_desktop, label, enabled)
+            (
+                a.config.hidden_all,
+                a.config.host_native_desktop,
+                a.config.icon_size,
+                label,
+                enabled,
+            )
         })
-        .unwrap_or((false, true, "检查更新".to_string(), true));
+        .unwrap_or((false, true, IconSize::default(), "检查更新".to_string(), true));
 
     let toggle_label = if hidden {
         w!("显示所有盒子")
@@ -499,6 +523,13 @@ pub(crate) unsafe fn show_tray_menu(hwnd: HWND, host_ref: &RefCell<TrayHost>) {
         autostart_flags,
         CMD_TOGGLE_AUTOSTART,
         w!("开机自动启动"),
+    );
+    crate::fence_menu::append_icon_size_submenu(
+        menu,
+        icon_size,
+        CMD_ICON_SIZE_SMALL,
+        CMD_ICON_SIZE_MEDIUM,
+        CMD_ICON_SIZE_LARGE,
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_DESKTOP_FENCE, w!("新建桌面分组盒"));
@@ -561,6 +592,21 @@ pub(crate) fn execute_command(cmd: usize, host_ref: &RefCell<TrayHost>) {
         CMD_TOGGLE_AUTOSTART => {
             let next = !is_autostart_enabled();
             let _ = set_autostart_enabled(next);
+        }
+        CMD_ICON_SIZE_SMALL => {
+            if let Ok(host) = host_ref.try_borrow() {
+                host.set_icon_size(IconSize::Small);
+            }
+        }
+        CMD_ICON_SIZE_MEDIUM => {
+            if let Ok(host) = host_ref.try_borrow() {
+                host.set_icon_size(IconSize::Medium);
+            }
+        }
+        CMD_ICON_SIZE_LARGE => {
+            if let Ok(host) = host_ref.try_borrow() {
+                host.set_icon_size(IconSize::Large);
+            }
         }
         CMD_UPDATE_ACTION => TrayHost::handle_update_menu_click(host_ref),
         CMD_EXIT => graceful_exit(host_ref),

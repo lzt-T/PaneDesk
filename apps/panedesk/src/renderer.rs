@@ -92,6 +92,12 @@ impl FenceRenderer {
             .retain(|(k, _)| valid.contains(k.as_str()));
     }
 
+    /// 清空已缓存图标与待上传队列（切换图标档位后触发按新尺寸重新提取）。
+    pub fn clear_icons(&mut self) {
+        self.icons.clear();
+        self.pending_uploads.clear();
+    }
+
     /// 当 DPI 改变时清空图标与字体，下一帧按新 DPI 重建。
     pub fn invalidate_dpi(&mut self) {
         self.icons.clear();
@@ -140,7 +146,7 @@ impl FenceRenderer {
         }
 
         // 消费后台线程已就绪的图标纹理，render 内部不做任何 Shell/COM IO
-        let metrics = compute_grid_metrics(cw as f32, ch as f32, state.dpi);
+        let metrics = compute_grid_metrics(cw as f32, ch as f32, state.dpi, state.icon_size);
         self.flush_pending_uploads();
 
         let Some(target) = self.target.clone() else {
@@ -200,6 +206,7 @@ impl FenceRenderer {
                         width,
                         state.expanded_height.max(height),
                         state.dpi,
+                        state.icon_size,
                     );
                     draw_scrollbar(
                         &target,
@@ -329,7 +336,7 @@ impl FenceRenderer {
         if state.collapsed || cw <= 0.0 || ch <= 0.0 {
             return Vec::new();
         }
-        let metrics = compute_grid_metrics(cw, ch, state.dpi);
+        let metrics = compute_grid_metrics(cw, ch, state.dpi, state.icon_size);
         let target_px = (metrics.icon_size.round() as i32).clamp(32, 128);
         let mut missing = Vec::new();
         for (index, entry) in state.entries.iter().enumerate() {

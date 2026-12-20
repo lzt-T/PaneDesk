@@ -261,7 +261,7 @@ pub(crate) unsafe extern "system" fn fence_wnd_proc(
                     None
                 } else {
                     let (cw, ch) = client_rect_f(hwnd);
-                    let metrics = compute_grid_metrics(cw, ch, window_dpi(hwnd));
+                    let metrics = compute_grid_metrics(cw, ch, window_dpi(hwnd), fence.icon_size());
                     hit_test_item(&metrics, fence.entries.len(), fence.scroll_y, x, y)
                         .and_then(|idx| fence.entries.get(idx).map(|e| e.full_path.clone()))
                 }

@@ -3,8 +3,10 @@ use crate::drag_overlay::{DragOverlay, DragOverlayContent};
 use crate::fence_window::{client_rect_f, request_repaint, FenceKindExt, FenceWindow};
 use crate::renderer::GraphicsContext;
 use crate::renderer_draw::{DropActionHint, DropVisualState};
-use panedesk_core::layout::{compute_grid_metrics, dpi_scale, hit_test_grid_slot};
-use panedesk_core::model::FenceKind;
+use panedesk_core::layout::{
+    compute_grid_metrics, dpi_scale, hit_test_grid_slot, icon_cell_preset,
+};
+use panedesk_core::model::{FenceKind, IconSize};
 use panedesk_win32::display::{monitor_rect_and_dpi_at, window_dpi};
 use panedesk_win32::shell_items::{desktop_folder_path, extract_file_icon};
 use panedesk_win32::shell_ops::transfer_single_item;
@@ -55,11 +57,15 @@ impl DragSession {
         &mut self,
         gfx: &GraphicsContext,
         fences: &[Rc<RefCell<FenceWindow>>],
+        icon_size: IconSize,
         payload: DragStartPayload,
     ) -> isize {
         self.clear_highlight(fences);
         let (_, dpi) = monitor_rect_and_dpi_at(payload.screen_x, payload.screen_y);
-        let icon_px = (52.0 * dpi_scale(dpi)).round().clamp(48.0, 128.0) as i32;
+        let preset = icon_cell_preset(icon_size);
+        let icon_px = ((preset.icon_size + 4.0) * dpi_scale(dpi))
+            .round()
+            .clamp(32.0, 128.0) as i32;
         let icon = extract_file_icon(&payload.item_path, icon_px);
 
         self.active = Some(ActiveDrag {
@@ -70,11 +76,12 @@ impl DragSession {
         let content = DragOverlayContent {
             display_name: payload.display_name,
             icon,
+            icon_size,
             grab_rx: payload.grab_rx,
             grab_ry: payload.grab_ry,
         };
         let (target_hwnd, visual, can_drop) =
-            self.evaluate_target(fences, payload.screen_x, payload.screen_y);
+            self.evaluate_target(fences, icon_size, payload.screen_x, payload.screen_y);
         self.apply_highlight(fences, target_hwnd, visual);
         self.overlay.show(
             gfx,
@@ -91,13 +98,15 @@ impl DragSession {
         &mut self,
         gfx: &GraphicsContext,
         fences: &[Rc<RefCell<FenceWindow>>],
+        icon_size: IconSize,
         screen_x: i32,
         screen_y: i32,
     ) -> isize {
         if self.active.is_none() {
             return 0;
         }
-        let (target_hwnd, visual, can_drop) = self.evaluate_target(fences, screen_x, screen_y);
+        let (target_hwnd, visual, can_drop) =
+            self.evaluate_target(fences, icon_size, screen_x, screen_y);
         self.apply_highlight(fences, target_hwnd, visual);
         self.overlay.update(gfx, screen_x, screen_y, can_drop != 0);
         can_drop
@@ -117,8 +126,9 @@ impl DragSession {
             return false;
         };
 
+        let icon_size = app.borrow().icon_size();
         let Some((target_win, target_slot)) =
-            resolve_drop_target(fences, &active.source_fence_id, screen_x, screen_y)
+            resolve_drop_target(fences, &active.source_fence_id, icon_size, screen_x, screen_y)
         else {
             return false;
         };
@@ -222,6 +232,7 @@ impl DragSession {
     fn evaluate_target(
         &self,
         fences: &[Rc<RefCell<FenceWindow>>],
+        icon_size: IconSize,
         screen_x: i32,
         screen_y: i32,
     ) -> (Option<HWND>, Option<DropVisualState>, isize) {
@@ -229,7 +240,7 @@ impl DragSession {
             return (None, None, 0);
         };
         let Some((target_win, slot)) =
-            resolve_drop_target(fences, &active.source_fence_id, screen_x, screen_y)
+            resolve_drop_target(fences, &active.source_fence_id, icon_size, screen_x, screen_y)
         else {
             return (None, None, 0);
         };
@@ -304,6 +315,7 @@ impl DragSession {
 fn resolve_drop_target(
     fences: &[Rc<RefCell<FenceWindow>>],
     source_fence_id: &str,
+    icon_size: IconSize,
     screen_x: i32,
     screen_y: i32,
 ) -> Option<(Rc<RefCell<FenceWindow>>, Option<usize>)> {
@@ -339,7 +351,7 @@ fn resolve_drop_target(
                 let _ = ScreenToClient(win.hwnd, &mut client_pt);
             }
             let (cw, ch) = client_rect_f(win.hwnd);
-            let metrics = compute_grid_metrics(cw, ch, window_dpi(win.hwnd));
+            let metrics = compute_grid_metrics(cw, ch, window_dpi(win.hwnd), icon_size);
             hit_test_grid_slot(
                 &metrics,
                 total_slots,

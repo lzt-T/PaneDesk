@@ -1,6 +1,7 @@
 use crate::drag_overlay::DragOverlayContent;
 use crate::renderer::GraphicsContext;
-use panedesk_core::layout::{aspect_fit_rect, RectF, BASE_CELL_HEIGHT, BASE_CELL_WIDTH};
+use panedesk_core::layout::{aspect_fit_rect, icon_cell_preset, RectF};
+use panedesk_core::model::IconSize;
 use windows::core::w;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -19,11 +20,12 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 /// 拖拽浮层外围透明阴影留白（96 DPI 基准像素）。
 pub(crate) const BASE_OVERLAY_PAD: f32 = 10.0;
 
-/// 计算指定 DPI 下半透明图标浮层的画布像素尺寸。
-pub(crate) fn overlay_canvas_size(scale: f32) -> (i32, i32) {
+/// 计算指定 DPI 与图标档位下半透明图标浮层的画布像素尺寸。
+pub(crate) fn overlay_canvas_size(scale: f32, icon_size: IconSize) -> (i32, i32) {
+    let preset = icon_cell_preset(icon_size);
     let pad = BASE_OVERLAY_PAD * scale;
-    let w = (BASE_CELL_WIDTH * scale + pad * 2.0).ceil() as i32;
-    let h = (BASE_CELL_HEIGHT * scale + pad * 2.0).ceil() as i32;
+    let w = (preset.cell_width * scale + pad * 2.0).ceil() as i32;
+    let h = (preset.cell_height * scale + pad * 2.0).ceil() as i32;
     (w, h)
 }
 
@@ -35,10 +37,12 @@ pub(crate) unsafe fn draw_ghost_icon(
     valid: bool,
     scale: f32,
 ) {
+    let preset = icon_cell_preset(content.icon_size);
     let pad = BASE_OVERLAY_PAD * scale;
-    let cell_w = BASE_CELL_WIDTH * scale;
-    let cell_h = BASE_CELL_HEIGHT * scale;
-    let icon_size = 50.0 * scale;
+    let cell_w = preset.cell_width * scale;
+    let cell_h = preset.cell_height * scale;
+    // 浮层图标略微放大 2px，保留拖拽脱离网格的浮起感
+    let icon_size = (preset.icon_size + 2.0) * scale;
     let icon_opacity = if valid { 0.88 } else { 0.52 };
     let text_alpha = if valid { 0.92 } else { 0.58 };
     let shadow_alpha = if valid { 0.22 } else { 0.12 };

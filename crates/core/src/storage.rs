@@ -1,7 +1,7 @@
 use crate::layout::dpi_scale;
 use crate::model::{
     AppConfig, AutoGroupRule, DisplayMonitorInfo, FenceConfig, FenceKind, FenceLayoutSnapshot,
-    FenceRect,
+    FenceRect, IconSize,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -137,6 +137,7 @@ pub fn load_config(path: &Path, work_area: FenceRect, dpi: u32) -> io::Result<Ap
         version: AppConfig::CURRENT_VERSION,
         hidden_all: legacy.hidden_all,
         host_native_desktop: true,
+        icon_size: IconSize::default(),
         fences: build_default_desktop_fences(work_area, dpi),
         desktop_assignments: BTreeMap::new(),
         item_orders: BTreeMap::new(),
@@ -309,5 +310,34 @@ mod tests {
         assert!(apply_snapshot(&mut cfg, &sig_single));
         assert_eq!(cfg.fences[0].rect, original_rect);
         assert!(!cfg.fences[0].collapsed);
+    }
+
+    #[test]
+    fn v2_config_without_icon_size_defaults_to_medium_and_roundtrips() {
+        let (dir, path) = temp_config_path();
+        fs::create_dir_all(&dir).unwrap();
+        let old_v2_json = r#"{
+          "version": 2,
+          "hidden_all": false,
+          "host_native_desktop": true,
+          "fences": [],
+          "desktop_assignments": {},
+          "item_orders": {},
+          "snapshots": {}
+        }"#;
+        fs::write(&path, old_v2_json).unwrap();
+
+        let loaded = load_config(&path, FenceRect::new(0, 0, 1920, 1040), 96).unwrap();
+        assert_eq!(loaded.icon_size, IconSize::Medium);
+
+        for size in [IconSize::Small, IconSize::Large] {
+            let mut cfg = create_default_config(FenceRect::new(0, 0, 1920, 1040), 96);
+            cfg.icon_size = size;
+            save_config_atomic(&path, &cfg).unwrap();
+            let reloaded = load_config(&path, FenceRect::new(0, 0, 1920, 1040), 96).unwrap();
+            assert_eq!(reloaded.icon_size, size);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

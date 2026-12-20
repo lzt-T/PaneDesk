@@ -129,6 +129,19 @@ pub struct FenceLayoutSnapshot {
     pub collapsed: bool,
 }
 
+/// 桌面盒子内的图标尺寸档位（96 DPI 基准，实际按显示器 DPI 等比缩放）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IconSize {
+    /// 小图标（32px，高密度收纳）。
+    Small,
+    /// 中图标（36px，默认平衡档）。
+    #[default]
+    Medium,
+    /// 大图标（48px，适合大屏或预览缩略图）。
+    Large,
+}
+
 /// 应用级持久化配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -138,6 +151,9 @@ pub struct AppConfig {
     /// 是否隐藏 Windows 原生桌面图标并由 PaneDesk 统一接管展示。
     #[serde(default = "default_true")]
     pub host_native_desktop: bool,
+    /// 全局图标尺寸档位，默认为 `IconSize::Medium`。
+    #[serde(default)]
+    pub icon_size: IconSize,
     #[serde(default)]
     pub fences: Vec<FenceConfig>,
     /// 手动归类映射表：规范化小写完整路径 -> 目标桌面分组盒 ID。
@@ -161,6 +177,7 @@ impl AppConfig {
             version: Self::CURRENT_VERSION,
             hidden_all: false,
             host_native_desktop: true,
+            icon_size: IconSize::default(),
             fences: Vec::new(),
             desktop_assignments: BTreeMap::new(),
             item_orders: BTreeMap::new(),
