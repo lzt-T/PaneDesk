@@ -19,8 +19,9 @@ use panedesk_core::grouping::partition_desktop_entries;
 use panedesk_core::storage::create_default_config;
 use panedesk_win32::backdrop::{enable_system_menu_theme, has_composition_attribute_api};
 use panedesk_win32::desktop_layer::{
-    find_desktop_listview, find_desktop_owner, is_native_desktop_icons_visible,
-    set_native_desktop_icons_visible,
+    find_desktop_listview, find_desktop_owner, install_console_ctrl_handler,
+    is_native_desktop_icons_visible, set_native_desktop_icons_visible,
+    uninstall_console_ctrl_handler,
 };
 use panedesk_win32::display::{enumerate_monitors, primary_work_area};
 use panedesk_win32::shell_items::{
@@ -85,9 +86,10 @@ fn main() {
     register_fence_class(hinstance);
     drag_overlay::register_drag_overlay_class(hinstance);
     let app = Rc::new(RefCell::new(AppState::new(gfx)));
-    let Some(_tray) = create_tray_host(hinstance, app) else {
+    let Some(tray) = create_tray_host(hinstance, app) else {
         return;
     };
+    let _ = install_console_ctrl_handler(tray.borrow().hwnd);
 
     let mut msg = MSG::default();
     unsafe {
@@ -96,6 +98,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    uninstall_console_ctrl_handler();
 }
 
 /// 只读自检模式：验证桌面句柄、公共桌面合并、3 盒智能分组、异步图标提取与首帧渲染（不隐藏原桌面）。

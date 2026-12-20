@@ -6,7 +6,8 @@ use crate::tray_wnd::tray_wnd_proc;
 use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect};
 use panedesk_win32::backdrop::allow_dark_mode_for_window;
 use panedesk_win32::desktop_layer::{
-    attach_to_desktop, taskbar_created_message, NativeDesktopGuard,
+    attach_to_desktop, set_native_desktop_icons_visible, taskbar_created_message,
+    NativeDesktopGuard,
 };
 use panedesk_win32::display::{enumerate_monitors, primary_work_area};
 use panedesk_win32::shell_ops::pick_folder_dialog;
@@ -19,11 +20,11 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MF_CHECKED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
+    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, IDI_APPLICATION, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WNDCLASSEXW,
+    WM_APP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -73,17 +74,18 @@ pub fn create_tray_host(
         let _ = RegisterClassExW(&wc);
     }
 
+    // 使用隐藏的顶层工具窗口（而非 HWND_MESSAGE），以正常接收系统广播消息与 WM_CLOSE
     let hwnd = unsafe {
         CreateWindowExW(
-            Default::default(),
+            WS_EX_TOOLWINDOW,
             TRAY_CLASS_NAME,
             w!("PaneDeskHost"),
-            Default::default(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            HWND_MESSAGE,
+            None,
             None,
             hinstance,
             None,
@@ -151,11 +153,6 @@ impl TrayHost {
         let next = !self.app.borrow().config.host_native_desktop;
         self.app.borrow_mut().set_host_native_desktop(next);
         self.desktop_guard.set_hidden(next);
-    }
-
-    /// 恢复 Windows 原生桌面图标可见。
-    pub(crate) fn restore_native_desktop(&mut self) {
-        self.desktop_guard.restore();
     }
 
     /// 重新枚举桌面合并条目并刷新全部盒子。
@@ -422,11 +419,20 @@ pub(crate) fn execute_command(cmd: usize, host_ref: &RefCell<TrayHost>) {
             }
         }
         CMD_EXIT => {
-            if let Ok(mut host) = host_ref.try_borrow_mut() {
+            // 先释放 RefMut 再销毁窗口，避免 WM_DESTROY 重入借用冲突；借用失败时直接兜底恢复桌面
+            let hwnd = if let Ok(mut host) = host_ref.try_borrow_mut() {
                 host.shutdown();
-            }
+                Some(host.hwnd)
+            } else {
+                let _ = set_native_desktop_icons_visible(true);
+                None
+            };
             unsafe {
-                PostQuitMessage(0);
+                if let Some(hwnd) = hwnd {
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    PostQuitMessage(0);
+                }
             }
         }
         _ => {}

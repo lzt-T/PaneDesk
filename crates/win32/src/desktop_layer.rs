@@ -1,10 +1,18 @@
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetParent, IsWindowVisible, RegisterWindowMessageW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_BOTTOM, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+    CTRL_SHUTDOWN_EVENT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, FindWindowW, GetParent, IsWindowVisible, PostMessageW,
+    RegisterWindowMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
+    HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_CLOSE,
+};
+
+/// 记录宿主窗口句柄，供控制台退出信号回调异步通知主线程优雅清理。
+static CONSOLE_EXIT_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 探测桌面图标视图 `SHELLDLL_DefView` 句柄（兼容 Win10 与 Win11 24H2）。
 pub fn find_desktop_defview() -> Option<HWND> {
@@ -97,10 +105,9 @@ impl NativeDesktopGuard {
         }
     }
 
-    /// 立即恢复原生桌面图标可见并解除隐藏标记。
+    /// 立即恢复原生桌面图标可见并解除隐藏标记（失败时保留标记以便后续重试）。
     pub fn restore(&mut self) {
-        if self.hidden {
-            let _ = set_native_desktop_icons_visible(true);
+        if self.hidden && set_native_desktop_icons_visible(true) {
             self.hidden = false;
         }
     }
@@ -159,4 +166,42 @@ pub fn send_to_desktop_bottom(hwnd: HWND) {
 /// 注册 `TaskbarCreated` 消息，用于监听 `explorer.exe` 重启后重新挂载桌面。
 pub fn taskbar_created_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
+
+/// 注册控制台退出信号处理器：收到终止信号时同步恢复原生桌面并通知宿主窗口优雅退出。
+pub fn install_console_ctrl_handler(host_hwnd: HWND) -> bool {
+    CONSOLE_EXIT_HOST_HWND.store(host_hwnd.0 as isize, Ordering::Release);
+    unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true).is_ok() }
+}
+
+/// 卸载控制台退出信号处理器并清空宿主窗口句柄引用。
+pub fn uninstall_console_ctrl_handler() {
+    CONSOLE_EXIT_HOST_HWND.store(0, Ordering::Release);
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), false);
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if !matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        return BOOL(0);
+    }
+
+    // 同步恢复原生桌面图标，确保即便进程随后被系统强杀桌面也不会变空
+    let _ = set_native_desktop_icons_visible(true);
+
+    let raw = CONSOLE_EXIT_HOST_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+
+    // Ctrl+C / Break 交由主线程优雅退出以清理托盘图标；其余关闭/注销/关机事件不阻塞系统终止
+    if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT) && raw != 0 {
+        BOOL(1)
+    } else {
+        BOOL(0)
+    }
 }

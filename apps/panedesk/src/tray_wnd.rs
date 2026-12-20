@@ -4,12 +4,14 @@ use crate::tray::{
     WM_APP_DRAG_CANCEL, WM_APP_DRAG_END, WM_APP_DRAG_MOVE, WM_APP_DRAG_START, WM_APP_REFRESH_ALL,
     WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE, WM_APP_TRAY,
 };
+use panedesk_win32::desktop_layer::set_native_desktop_icons_visible;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW, GWLP_USERDATA,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW,
+    GWLP_USERDATA, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_QUERYENDSESSION, WM_RBUTTONUP,
 };
 
 /// 托盘隐藏宿主窗口消息过程：负责托盘交互、跨盒拖放调度与关机/销毁时恢复原生桌面。
@@ -109,16 +111,26 @@ pub(crate) unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
-            if let Ok(mut host) = host_ref.try_borrow_mut() {
-                host.restore_native_desktop();
+            if wparam.0 != 0 {
+                if let Ok(mut host) = host_ref.try_borrow_mut() {
+                    host.shutdown();
+                } else {
+                    let _ = set_native_desktop_icons_visible(true);
+                }
             }
             LRESULT(0)
         }
         WM_DESTROY => {
             if let Ok(mut host) = host_ref.try_borrow_mut() {
-                host.restore_native_desktop();
+                host.shutdown();
+            } else {
+                let _ = set_native_desktop_icons_visible(true);
             }
             remove_tray_icon(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
