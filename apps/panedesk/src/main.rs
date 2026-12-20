@@ -14,6 +14,9 @@ mod renderer;
 mod renderer_draw;
 mod tray;
 mod tray_wnd;
+mod update_dialog;
+mod update_dialog_draw;
+mod update_dialog_layout;
 mod updater;
 
 use app_state::AppState;
@@ -85,6 +88,7 @@ fn main() {
 
     register_fence_class(hinstance);
     drag_overlay::register_drag_overlay_class(hinstance);
+    update_dialog::register_update_dialog_class(hinstance);
     let app = Rc::new(RefCell::new(AppState::new(gfx)));
     let Some(tray) = create_tray_host(hinstance, app) else {
         return;
@@ -223,6 +227,7 @@ fn run_self_check() -> i32 {
     let hinstance = hmodule.into();
     register_fence_class(hinstance);
     drag_overlay::register_drag_overlay_class(hinstance);
+    update_dialog::register_update_dialog_class(hinstance);
 
     let app = Rc::new(RefCell::new(AppState::new(gfx)));
     let Some(test_win) = create_fence_window(hinstance, app, &default_cfg.fences[0], false) else {

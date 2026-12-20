@@ -4,10 +4,11 @@ use crate::tray::{
     WM_APP_DRAG_CANCEL, WM_APP_DRAG_END, WM_APP_DRAG_MOVE, WM_APP_DRAG_START, WM_APP_REFRESH_ALL,
     WM_APP_REMOVE_FENCE, WM_APP_RENAME_FENCE, WM_APP_TRAY,
 };
+use crate::update_dialog::WM_APP_UPDATE_DIALOG_ACTION;
 use crate::updater::{
-    CheckOutcome, DownloadOutcome, NIN_BALLOONUSERCLICK_MSG, TIMER_UPDATE_DAILY,
+    CheckOutcome, DownloadOutcome, DownloadProgress, NIN_BALLOONUSERCLICK_MSG, TIMER_UPDATE_DAILY,
     TIMER_UPDATE_INIT, UPDATE_DAILY_INTERVAL_MS, WM_APP_UPDATE_CHECK_DONE,
-    WM_APP_UPDATE_DOWNLOAD_DONE,
+    WM_APP_UPDATE_DOWNLOAD_DONE, WM_APP_UPDATE_PROGRESS,
 };
 use panedesk_win32::desktop_layer::set_native_desktop_icons_visible;
 use std::cell::RefCell;
@@ -130,9 +131,20 @@ pub(crate) unsafe extern "system" fn tray_wnd_proc(
             TrayHost::handle_update_check_done(host_ref, *outcome);
             LRESULT(0)
         }
+        WM_APP_UPDATE_PROGRESS => {
+            let progress = Box::from_raw(lparam.0 as *mut DownloadProgress);
+            if let Ok(mut host) = host_ref.try_borrow_mut() {
+                host.handle_update_progress(*progress);
+            }
+            LRESULT(0)
+        }
         WM_APP_UPDATE_DOWNLOAD_DONE => {
             let outcome = Box::from_raw(lparam.0 as *mut DownloadOutcome);
             TrayHost::handle_update_download_done(host_ref, *outcome);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_DIALOG_ACTION => {
+            TrayHost::handle_update_dialog_action(host_ref, wparam.0, lparam.0);
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {

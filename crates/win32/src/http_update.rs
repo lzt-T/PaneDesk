@@ -9,7 +9,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -19,6 +19,9 @@ use windows::Win32::Security::Cryptography::{
 
 const READ_CHUNK_SIZE: usize = 32 * 1024;
 const SHA256_LEN: usize = 32;
+
+/// 下载被调用方主动取消时返回的内部哨兵错误文案。
+pub const DOWNLOAD_CANCELLED_ERR: &str = "__DOWNLOAD_CANCELLED__";
 
 /// WinHTTP 句柄 RAII 守卫，防止错误早退导致句柄泄漏。
 struct WinHttpHandle(*mut c_void);
@@ -145,12 +148,13 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path))
 }
 
-/// 通过 WinHTTP 执行流式 HTTPS GET 请求（自动继承系统代理）。
+/// 通过 WinHTTP 执行流式 HTTPS GET 请求（自动继承系统代理），支持进度回调与中止下载。
 fn winhttp_get_stream(
     url: &str,
     user_agent: &str,
     max_bytes: usize,
     on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
 ) -> Result<(), String> {
     let (host, port, path) = parse_https_url(url)?;
     let ua_w = to_wide_null(user_agent);
@@ -218,6 +222,29 @@ fn winhttp_get_stream(
         return Err(format!("服务器返回异常状态码: HTTP {status_code}"));
     }
 
+    let mut content_length_raw: u32 = 0;
+    let mut cl_size = size_of::<u32>() as u32;
+    let content_length = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut content_length_raw as *mut u32 as *mut c_void),
+            &mut cl_size,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .and(if content_length_raw > 0 {
+            Some(content_length_raw as u64)
+        } else {
+            None
+        })
+    };
+
+    if !on_progress(0, content_length) {
+        return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+    }
+
     let mut total: usize = 0;
     let mut buf = vec![0u8; READ_CHUNK_SIZE];
     loop {
@@ -248,6 +275,9 @@ fn winhttp_get_stream(
             return Err("更新响应体积超出安全上限".to_string());
         }
         on_chunk(&buf[..read as usize])?;
+        if !on_progress(total as u64, content_length) {
+            return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+        }
     }
 
     Ok(())
@@ -263,10 +293,16 @@ pub fn sha256_bytes(data: &[u8]) -> Result<String, String> {
 /// 发送 HTTPS GET 请求并返回完整响应字节。
 pub fn http_get_bytes(url: &str, user_agent: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    winhttp_get_stream(url, user_agent, max_bytes, &mut |chunk| {
-        out.extend_from_slice(chunk);
-        Ok(())
-    })?;
+    winhttp_get_stream(
+        url,
+        user_agent,
+        max_bytes,
+        &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+        &mut |_, _| true,
+    )?;
     Ok(out)
 }
 
@@ -277,17 +313,39 @@ pub fn http_download_to_file_and_sha256(
     dest_path: &Path,
     max_bytes: usize,
 ) -> Result<String, String> {
+    http_download_to_file_and_sha256_with_progress(url, user_agent, dest_path, max_bytes, |_, _| {
+        true
+    })
+}
+
+/// 流式下载更新文件并计算 SHA-256，支持按块回报进度 `(已下载字节, 总字节)`；回调返回 `false` 时中止下载并清理半成品文件。
+pub fn http_download_to_file_and_sha256_with_progress<F>(
+    url: &str,
+    user_agent: &str,
+    dest_path: &Path,
+    max_bytes: usize,
+    mut on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(u64, Option<u64>) -> bool,
+{
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建临时更新目录失败: {e}"))?;
     }
     let mut file = File::create(dest_path).map_err(|e| format!("创建更新文件失败: {e}"))?;
     let mut hasher = Sha256Hasher::new()?;
 
-    let stream_res = winhttp_get_stream(url, user_agent, max_bytes, &mut |chunk| {
-        file.write_all(chunk)
-            .map_err(|e| format!("写入更新文件失败: {e}"))?;
-        hasher.update(chunk)
-    });
+    let stream_res = winhttp_get_stream(
+        url,
+        user_agent,
+        max_bytes,
+        &mut |chunk| {
+            file.write_all(chunk)
+                .map_err(|e| format!("写入更新文件失败: {e}"))?;
+            hasher.update(chunk)
+        },
+        &mut on_progress,
+    );
     if let Err(err) = stream_res {
         drop(file);
         let _ = fs::remove_file(dest_path);

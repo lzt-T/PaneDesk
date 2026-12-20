@@ -1,8 +1,28 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// 默认的 GitHub Releases 最新更新清单地址。
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
     "https://github.com/lzt-T/PaneDesk/releases/latest/download/latest.json";
+
+/// 更新日志无有效面向用户条目时的默认兜底文案。
+const DEFAULT_RELEASE_NOTE_TEXT: &str = "常规体验优化与问题修复";
+
+/// 面向用户的更新日志条目类别（用于渲染柔和语义色圆点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseNoteKind {
+    Feature,
+    Fix,
+    Improvement,
+    General,
+}
+
+/// 清洗后的单条面向用户更新说明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseNoteItem {
+    pub kind: ReleaseNoteKind,
+    pub text: String,
+}
 
 /// 允许的更新源 HTTPS 域名白名单（含子域名匹配）。
 const ALLOWED_UPDATE_HOSTS: &[&str] = &[
@@ -104,7 +124,7 @@ pub fn normalize_sha256_hex(raw: &str) -> Option<String> {
 pub fn format_notes_preview(notes: &str, max_chars: usize) -> String {
     let trimmed = notes.trim();
     if trimmed.is_empty() {
-        return "常规体验优化与问题修复".to_string();
+        return DEFAULT_RELEASE_NOTE_TEXT.to_string();
     }
     if max_chars == 0 {
         return String::new();
@@ -116,6 +136,131 @@ pub fn format_notes_preview(notes: &str, max_chars: usize) -> String {
     } else {
         preview
     }
+}
+
+/// 将原始 Release 说明或 commit 列表清洗为面向用户的结构化条目。
+pub fn parse_user_release_notes(notes: &str) -> Vec<ReleaseNoteItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw_line in notes.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || is_noise_line(trimmed) {
+            continue;
+        }
+        let body = strip_github_pr_suffix(strip_list_marker(trimmed)).trim();
+        if body.is_empty() {
+            continue;
+        }
+        let (kind, cleaned) = match classify_commit_prefix(body) {
+            // 显式过滤掉 chore/docs/ci/test 等开发流水提交
+            Some((None, _)) => continue,
+            Some((Some(k), rest)) => (k, rest.trim()),
+            None => (ReleaseNoteKind::General, body),
+        };
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.to_string()) {
+            items.push(ReleaseNoteItem {
+                kind,
+                text: cleaned.to_string(),
+            });
+        }
+    }
+
+    if items.is_empty() {
+        items.push(ReleaseNoteItem {
+            kind: ReleaseNoteKind::General,
+            text: DEFAULT_RELEASE_NOTE_TEXT.to_string(),
+        });
+    }
+    items
+}
+
+fn is_noise_line(line: &str) -> bool {
+    if line.starts_with('#') {
+        return true;
+    }
+    if line.len() >= 3 && line.chars().all(|c| matches!(c, '-' | '*' | '_')) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("full changelog:")
+        || lower.starts_with("merge pull request")
+        || lower.starts_with("merge branch")
+}
+
+fn strip_list_marker(line: &str) -> &str {
+    let mut s = line.trim_start();
+    if matches!(s, "-" | "*" | "+" | "•" | "·") {
+        return "";
+    }
+    for prefix in ["- ", "* ", "+ ", "• ", "· "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    // 处理 `1. xxx` / `2) xxx` 形式的有序列标记
+    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 {
+        let after_digits = &s[digit_len..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
+            s = rest.trim_start();
+        }
+    }
+    s
+}
+
+fn strip_github_pr_suffix(line: &str) -> &str {
+    let mut s = line.trim_end();
+    if let Some(idx) = s.find(" by @") {
+        let tail = &s[idx + 5..];
+        if tail.contains(" in https://") {
+            s = s[..idx].trim_end();
+        }
+    }
+    if let Some(stripped) = s.strip_suffix(')') {
+        if let Some(open_idx) = stripped.rfind(" (#") {
+            let num_part = &stripped[open_idx + 3..];
+            if !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) {
+                s = stripped[..open_idx].trim_end();
+            }
+        }
+    }
+    s
+}
+
+/// 解析行首 Conventional Commit 前缀；返回 `None` 表示普通用户文案。
+fn classify_commit_prefix(line: &str) -> Option<(Option<ReleaseNoteKind>, &str)> {
+    let type_end = line.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if type_end == 0 {
+        return None;
+    }
+    let commit_type = &line[..type_end];
+    let mut rest = &line[type_end..];
+    // 跳过可选作用域 `(scope)`
+    if let Some(after_open) = rest.strip_prefix('(') {
+        let close = after_open.find(')')?;
+        rest = &after_open[close + 1..];
+    }
+    // 跳过可选破坏性变更标记 `!`
+    rest = rest.strip_prefix('!').unwrap_or(rest);
+    let body = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('：'))?;
+
+    let kind = match commit_type.to_ascii_lowercase().as_str() {
+        "feat" | "feature" => Some(ReleaseNoteKind::Feature),
+        "fix" | "bugfix" | "hotfix" => Some(ReleaseNoteKind::Fix),
+        "perf" | "refactor" | "improve" | "opt" => Some(ReleaseNoteKind::Improvement),
+        "chore" | "docs" | "doc" | "ci" | "build" | "test" | "tests" | "style" | "release" => None,
+        _ => return None,
+    };
+    Some((kind, body))
 }
 
 #[cfg(test)]
@@ -206,5 +351,66 @@ mod tests {
         assert_eq!(format_notes_preview("  ", 20), "常规体验优化与问题修复");
         assert_eq!(format_notes_preview("修复多屏布局", 10), "修复多屏布局");
         assert_eq!(format_notes_preview("一二三四五六", 4), "一二三四...");
+    }
+
+    #[test]
+    fn parse_user_release_notes_filters_dev_commits_and_maps_kinds() {
+        let raw = r#"
+## 更新内容
+---
+- chore: 发布 v0.2.1
+- docs: 新增项目 README 说明文档
+- ci(release): 调整构建流水线
+- test: 补充布局单测
+- feat(ui): 新增图标大小切换菜单 (#12)
+- fix: 修复盒子失焦或操作后图标选中态残留问题 by @alice in https://github.com/lzt-T/PaneDesk/pull/15
+* perf: 优化拖拽时重绘性能
++ refactor!: 重构配置快照结构
+1. 支持开机自动启动
+2) 支持开机自动启动
+•
+Full Changelog: https://github.com/lzt-T/PaneDesk/compare/v0.2.0...v0.2.1
+Merge pull request #18 from lzt-T/main
+Merge branch 'dev'
+"#;
+        let items = parse_user_release_notes(raw);
+        assert_eq!(
+            items,
+            vec![
+                ReleaseNoteItem {
+                    kind: ReleaseNoteKind::Feature,
+                    text: "新增图标大小切换菜单".to_string(),
+                },
+                ReleaseNoteItem {
+                    kind: ReleaseNoteKind::Fix,
+                    text: "修复盒子失焦或操作后图标选中态残留问题".to_string(),
+                },
+                ReleaseNoteItem {
+                    kind: ReleaseNoteKind::Improvement,
+                    text: "优化拖拽时重绘性能".to_string(),
+                },
+                ReleaseNoteItem {
+                    kind: ReleaseNoteKind::Improvement,
+                    text: "重构配置快照结构".to_string(),
+                },
+                ReleaseNoteItem {
+                    kind: ReleaseNoteKind::General,
+                    text: "支持开机自动启动".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_user_release_notes_falls_back_when_empty_or_all_filtered() {
+        let fallback = vec![ReleaseNoteItem {
+            kind: ReleaseNoteKind::General,
+            text: "常规体验优化与问题修复".to_string(),
+        }];
+        assert_eq!(parse_user_release_notes("   \n\n"), fallback);
+        assert_eq!(
+            parse_user_release_notes("- chore: bump version\n- docs: fix typo\n"),
+            fallback
+        );
     }
 }

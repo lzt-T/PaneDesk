@@ -4,12 +4,18 @@ use crate::fence_hover::reset_hover_state;
 use crate::fence_window::{apply_layout, create_fence_window, FenceKindExt, FenceWindow};
 use crate::rename_dialog::prompt_rename;
 use crate::tray_wnd::tray_wnd_proc;
+use crate::update_dialog::{
+    UpdateDialog, DIALOG_ACTION_CANCEL_DOWNLOAD, DIALOG_ACTION_CLOSED, DIALOG_ACTION_RETRY_CHECK,
+    DIALOG_ACTION_START_UPDATE,
+};
+use crate::update_dialog_layout::DialogMode;
 use crate::updater::{
-    confirm_update_dialog, launch_update_and_prepare_exit, show_info_box, show_warn_box,
-    CheckOutcome, CheckUiAction, DownloadOutcome, DownloadUiAction, UpdateManager,
-    TIMER_UPDATE_DAILY, TIMER_UPDATE_INIT, UPDATE_INIT_DELAY_MS,
+    launch_update_and_prepare_exit, CheckOutcome, CheckUiAction, DownloadOutcome,
+    DownloadProgress, DownloadUiAction, UpdateManager, CURRENT_VERSION, TIMER_UPDATE_DAILY,
+    TIMER_UPDATE_INIT, UPDATE_INIT_DELAY_MS,
 };
 use panedesk_core::model::{AutoGroupRule, FenceConfig, FenceKind, FenceRect, IconSize};
+use panedesk_core::update::{parse_user_release_notes, UpdateManifest};
 use panedesk_win32::autostart::{is_autostart_enabled, set_autostart_enabled};
 use panedesk_win32::backdrop::allow_dark_mode_for_window;
 use panedesk_win32::desktop_layer::{
@@ -72,6 +78,7 @@ pub struct TrayHost {
     fences: Vec<Rc<RefCell<FenceWindow>>>,
     drag_session: DragSession,
     pub(crate) updater: UpdateManager,
+    update_dialog: Option<Rc<RefCell<UpdateDialog>>>,
 }
 
 /// 创建隐藏宿主窗口与系统托盘图标，并拉起所有持久化盒子窗口。
@@ -121,6 +128,7 @@ pub fn create_tray_host(
         fences: Vec::new(),
         drag_session: DragSession::new(hinstance),
         updater: UpdateManager::new(),
+        update_dialog: None,
     }));
 
     let raw = Rc::into_raw(host.clone()) as isize;
@@ -374,6 +382,13 @@ impl TrayHost {
             let _ = KillTimer(self.hwnd, TIMER_UPDATE_INIT);
             let _ = KillTimer(self.hwnd, TIMER_UPDATE_DAILY);
         }
+        let _ = self.updater.cancel_download();
+        if let Some(dlg) = self.update_dialog.take() {
+            let dlg_hwnd = dlg.borrow().hwnd();
+            unsafe {
+                let _ = DestroyWindow(dlg_hwnd);
+            }
+        }
         self.drag_session.destroy();
         self.desktop_guard.restore();
         for fence in self.fences.drain(..) {
@@ -382,95 +397,199 @@ impl TrayHost {
         remove_tray_icon(self.hwnd);
     }
 
-    /// 响应托盘菜单中的更新项（先释放借用，防止模态确认框重入）。
-    pub(crate) fn handle_update_menu_click(host_ref: &RefCell<Self>) {
-        let snapshot = host_ref
-            .try_borrow()
-            .ok()
-            .map(|h| (h.hwnd, h.updater.available_manifest()));
-        let Some((hwnd, available)) = snapshot else {
-            return;
+    fn open_update_dialog(&mut self, mode: DialogMode) {
+        if let Some(ref dlg) = self.update_dialog {
+            if let Ok(mut d) = dlg.try_borrow_mut() {
+                d.set_mode(mode);
+                d.bring_to_front();
+                return;
+            }
+        }
+        let gfx_created = {
+            let app = self.app.borrow();
+            UpdateDialog::show(self.hinstance, self.hwnd, &app.gfx, mode)
         };
-        if let Some(manifest) = available {
-            Self::prompt_and_start_download(host_ref, hwnd, manifest);
-        } else if let Ok(mut host) = host_ref.try_borrow_mut() {
-            host.updater.trigger_check(hwnd, true);
+        self.update_dialog = gfx_created;
+    }
+
+    /// 响应托盘菜单中的更新项。
+    pub(crate) fn handle_update_menu_click(host_ref: &RefCell<Self>) {
+        if let Ok(mut host) = host_ref.try_borrow_mut() {
+            if let Some(manifest) = host.updater.available_manifest() {
+                host.open_update_dialog(mode_update_available(&manifest, None));
+            } else if let Some((manifest, dl, total)) = host.updater.downloading_snapshot() {
+                host.open_update_dialog(mode_downloading(&manifest, dl, total));
+            } else {
+                let hwnd = host.hwnd;
+                host.updater.trigger_check(hwnd, true);
+            }
         }
     }
 
     /// 响应点击托盘更新气泡通知。
     pub(crate) fn handle_balloon_click(host_ref: &RefCell<Self>) {
-        let snapshot = host_ref
-            .try_borrow()
-            .ok()
-            .and_then(|h| h.updater.available_manifest().map(|m| (h.hwnd, m)));
-        if let Some((hwnd, manifest)) = snapshot {
-            Self::prompt_and_start_download(host_ref, hwnd, manifest);
+        if let Ok(mut host) = host_ref.try_borrow_mut() {
+            if let Some(manifest) = host.updater.available_manifest() {
+                host.open_update_dialog(mode_update_available(&manifest, None));
+            } else if let Some((manifest, dl, total)) = host.updater.downloading_snapshot() {
+                host.open_update_dialog(mode_downloading(&manifest, dl, total));
+            }
         }
     }
 
-    /// 处理后台检查更新完成消息（在释放借用后弹出模态提示）。
+    /// 处理后台检查更新完成消息。
     pub(crate) fn handle_update_check_done(host_ref: &RefCell<Self>, outcome: CheckOutcome) {
-        let next = host_ref.try_borrow_mut().ok().map(|mut h| {
-            let hwnd = h.hwnd;
-            (hwnd, h.updater.handle_check_done(hwnd, outcome))
-        });
-        let Some((hwnd, action)) = next else {
+        if let Ok(mut host) = host_ref.try_borrow_mut() {
+            let hwnd = host.hwnd;
+            match host.updater.handle_check_done(hwnd, outcome) {
+                CheckUiAction::None => {}
+                CheckUiAction::ConfirmUpdate(manifest) => {
+                    host.open_update_dialog(mode_update_available(&manifest, None));
+                }
+                CheckUiAction::ShowInfo { title, message } => {
+                    host.open_update_dialog(DialogMode::Info {
+                        title: title.to_string(),
+                        message,
+                    });
+                }
+                CheckUiAction::ShowWarn {
+                    title,
+                    message,
+                    retry_check,
+                } => {
+                    host.open_update_dialog(DialogMode::Warn {
+                        title: title.to_string(),
+                        message,
+                        retry_check,
+                    });
+                }
+            }
+        }
+    }
+
+    /// 处理后台下载进度消息并刷新弹窗进度条。
+    pub(crate) fn handle_update_progress(&mut self, progress: DownloadProgress) {
+        if let Some((downloaded, total)) = self.updater.handle_progress(progress) {
+            if let Some(ref dlg) = self.update_dialog {
+                if let Ok(mut d) = dlg.try_borrow_mut() {
+                    d.update_progress(downloaded, total);
+                }
+            }
+        }
+    }
+
+    /// 处理自绘更新弹窗回传的按钮与关闭动作。
+    pub(crate) fn handle_update_dialog_action(
+        host_ref: &RefCell<Self>,
+        action: usize,
+        lparam: isize,
+    ) {
+        let Ok(mut host) = host_ref.try_borrow_mut() else {
             return;
         };
         match action {
-            CheckUiAction::None => {}
-            CheckUiAction::ConfirmUpdate(manifest) => {
-                Self::prompt_and_start_download(host_ref, hwnd, manifest);
+            DIALOG_ACTION_START_UPDATE => {
+                let Some(manifest) = host.updater.available_manifest() else {
+                    return;
+                };
+                let hwnd = host.hwnd;
+                if let Some(err) = host.updater.start_download(hwnd, manifest.clone()) {
+                    host.open_update_dialog(mode_update_available(&manifest, Some(err)));
+                } else {
+                    host.open_update_dialog(mode_downloading(&manifest, 0, None));
+                }
             }
-            CheckUiAction::ShowInfo { title, message } => show_info_box(hwnd, title, &message),
-            CheckUiAction::ShowWarn { title, message } => show_warn_box(hwnd, title, &message),
+            DIALOG_ACTION_CANCEL_DOWNLOAD => {
+                if let Some(manifest) = host.updater.cancel_download() {
+                    host.open_update_dialog(mode_update_available(&manifest, None));
+                }
+            }
+            DIALOG_ACTION_RETRY_CHECK => {
+                if let Some(dlg) = host.update_dialog.take() {
+                    let dlg_hwnd = dlg.borrow().hwnd();
+                    unsafe {
+                        let _ = DestroyWindow(dlg_hwnd);
+                    }
+                }
+                let hwnd = host.hwnd;
+                host.updater.trigger_check(hwnd, true);
+            }
+            DIALOG_ACTION_CLOSED => {
+                // 仅当关闭通知匹配当前持有窗口句柄时清理引用，防止旧窗口销毁误清空新弹窗
+                let matches_current = host
+                    .update_dialog
+                    .as_ref()
+                    .is_some_and(|dlg| dlg.borrow().hwnd().0 as isize == lparam);
+                if matches_current {
+                    host.update_dialog = None;
+                    let _ = host.updater.cancel_download();
+                }
+            }
+            _ => {}
         }
     }
 
     /// 处理后台下载更新完成消息，成功后启动更新并优雅退出当前实例。
     pub(crate) fn handle_update_download_done(host_ref: &RefCell<Self>, outcome: DownloadOutcome) {
-        let next = host_ref
-            .try_borrow_mut()
-            .ok()
-            .map(|mut h| (h.hwnd, h.updater.handle_download_done(outcome)));
-        let Some((hwnd, action)) = next else {
-            return;
+        let action = match host_ref.try_borrow_mut() {
+            Ok(mut h) => h.updater.handle_download_done(outcome),
+            Err(_) => return,
         };
         match action {
-            DownloadUiAction::ShowWarn { title, message } => show_warn_box(hwnd, title, &message),
+            DownloadUiAction::None => {}
+            DownloadUiAction::ShowError { manifest, message } => {
+                if let Ok(mut h) = host_ref.try_borrow_mut() {
+                    h.open_update_dialog(mode_update_available(&manifest, Some(message)));
+                }
+            }
             DownloadUiAction::Apply {
                 path,
                 installer_mode,
+                manifest,
             } => {
+                if let Ok(h) = host_ref.try_borrow() {
+                    if let Some(ref dlg) = h.update_dialog {
+                        if let Ok(mut d) = dlg.try_borrow_mut() {
+                            d.set_verifying();
+                        }
+                    }
+                }
                 if let Err(err) = launch_update_and_prepare_exit(&path, installer_mode) {
-                    show_warn_box(
-                        hwnd,
-                        "应用更新失败",
-                        &format!("无法启动更新安装或替换程序。\n\n详情：{err}"),
-                    );
+                    if let Ok(mut h) = host_ref.try_borrow_mut() {
+                        h.open_update_dialog(mode_update_available(
+                            &manifest,
+                            Some(format!("启动更新失败：{err}")),
+                        ));
+                    }
                     return;
                 }
                 graceful_exit(host_ref);
             }
         }
     }
+}
 
-    fn prompt_and_start_download(
-        host_ref: &RefCell<Self>,
-        hwnd: HWND,
-        manifest: panedesk_core::update::UpdateManifest,
-    ) {
-        if !confirm_update_dialog(hwnd, &manifest) {
-            return;
-        }
-        let err = host_ref
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut h| h.updater.start_download(hwnd, manifest));
-        if let Some(msg) = err {
-            show_warn_box(hwnd, "下载更新失败", &msg);
-        }
+fn mode_update_available(manifest: &UpdateManifest, error: Option<String>) -> DialogMode {
+    DialogMode::UpdateAvailable {
+        version: manifest.version.clone(),
+        current_version: CURRENT_VERSION.to_string(),
+        items: parse_user_release_notes(&manifest.notes),
+        error,
+    }
+}
+
+fn mode_downloading(manifest: &UpdateManifest, downloaded: u64, total: Option<u64>) -> DialogMode {
+    DialogMode::Downloading {
+        version: manifest.version.clone(),
+        current_version: CURRENT_VERSION.to_string(),
+        items: parse_user_release_notes(&manifest.notes),
+        downloaded,
+        total,
+        visual_ratio: total
+            .map(|t| (downloaded as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        indeterminate_phase: 0.0,
+        verifying: false,
     }
 }
 
